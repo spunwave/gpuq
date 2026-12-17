@@ -56,13 +56,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `token_file` the daemon creates is mode `0640`, for sharing by group. The daemon logs where
   its token comes from, and refuses to start when it would have to generate one but has no
   `XDG_STATE_HOME` or `HOME` to keep it in. A refused CLI says where its token came from.
+- Re-adopting a lease (`resume_id`) needs the new `resume_token` of its `granted` event,
+  a secret only the lease's client gets; the id alone, shown in `/status` and the history, no
+  longer takes a lease over. A resume works within a short window (at least 5 s, or
+  `resume_grace_s`) after a connection loss or a restart, queues when the cards are busy
+  instead of being granted over another lease, obeys `deny`, and is refused for revoked
+  (`gpuq release`, evicted), unknown, expired or still-active leases, with a `code` in the
+  error. Resume tokens survive a restart in `resumes-PORT.json` (mode `0600`) next to the
+  holds file; without a state dir, resumes after a restart are taken on trust as before.
 
 Upgrading: with the daemon and its clients under one user, nothing to do. When other users
 run `gpuq` against it (the packaged `gpuq` system user, or a daemon run from someone else's
 account), set `[api] token_file` to a path the daemon can create, restart it, and add those
 users to the daemon's group (`docs/config.md`, "Sharing the token"); or hand them the token
 through `GPUQ_TOKEN`. Scripts that call the API directly need the two headers
-(`docs/lease-api.md`).
+(`docs/lease-api.md`). Jobs started by an older `gpuq run` cannot re-adopt their lease after
+the upgrade (they have no resume token): restart the daemon while no `gpuq run` job runs.
 
 ## [0.4.1] - 2026-11-10
 

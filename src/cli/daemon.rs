@@ -417,6 +417,20 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         .find(|c| c.name == desktop_card)
         .map(|c| c.probe.clone());
     let handle = arbiter::spawn_cards(cfg.arbiter_settings(), cards, 0, backend.clone(), hook);
+    // Per API port so concurrent daemons do not share one file; the same daemon keeps its
+    // path across a restart on the same address. Without a state dir, `gpuq run` jobs still
+    // re-adopt their leases after a restart, taken on trust.
+    let resume_file = cfg
+        .api
+        .holds_path()
+        .map(|p| p.with_file_name(format!("resumes-{}.json", cfg.api.port)));
+    if resume_file.is_none() {
+        tracing::warn!(
+            "no state dir (XDG_STATE_HOME or HOME): after a restart, lease resumes cannot be \
+             checked and are taken on trust"
+        );
+    }
+    handle.set_resume_file(resume_file);
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
 

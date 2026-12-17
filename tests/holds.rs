@@ -154,6 +154,34 @@ async fn until_release_and_release_by_owner_are_idempotent() {
 }
 
 #[tokio::test]
+async fn a_resumed_lease_of_a_denied_class_is_refused_too() {
+    let api = api_with(|g| g.deny = vec!["interactive".into()]).await;
+    let mut ev = api
+        .lease_ok(json!({"class": "interactive", "vram": "1G", "name": "chat"}))
+        .await;
+    let (id, token) = ev.granted_with_token().await;
+    ev.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+    let (status, v) = api
+        .post("/hold", json!({"class": "game", "name": "steam"}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = api
+        .post_lease_raw(json!({"class": "interactive", "vram": "1G", "name": "chat",
+                               "resume_id": id, "resume_token": token}))
+        .await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["denied"], true, "{v}");
+    assert!(!api
+        .rig
+        .status()
+        .await
+        .leases
+        .iter()
+        .any(|l| l.name == "chat"));
+}
+
+#[tokio::test]
 async fn an_exclusive_hold_evicts_denies_and_makes_the_llm_wait() {
     let api = api_with(|g| {
         g.evict = vec!["voice".into()];

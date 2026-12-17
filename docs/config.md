@@ -252,7 +252,7 @@ The LLM server behind the gate and when it gives up the card.
 | `reload_delay_s` | `20` | Pause after the last job before reloading the resident model. |
 | `reload_slack_mib` | `1024` | Reload once VRAM is within this of the level seen right after the unload... |
 | `reload_wait_s` | `120` | ...or after waiting this long. |
-| `resume_grace_s` | `30` | After a gpuq restart, time for `gpuq run` clients to re-adopt their leases. |
+| `resume_grace_s` | `30` | After a gpuq restart, time for `gpuq run` clients to re-adopt their leases (the resume window is at least 5 s). |
 | `batch_hold_s` | `0` | Hold LLM requests this long behind yieldable batch jobs. `0` = off. |
 | `batch_hold_count` | `0` | Hand over earlier once this many LLM requests are queued. `0` = timer only. |
 

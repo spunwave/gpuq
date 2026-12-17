@@ -20,6 +20,8 @@ pub enum ClientError {
     Down(String),
     /// gpuq answered but said no.
     Refused(String),
+    /// gpuq will never re-adopt this lease: its resume id is unknown, expired or revoked.
+    ResumeGone(String),
     /// Anything else, e.g. the stream broke.
     Other(String),
 }
@@ -27,9 +29,10 @@ pub enum ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientError::Down(m) | ClientError::Refused(m) | ClientError::Other(m) => {
-                f.write_str(m)
-            }
+            ClientError::Down(m)
+            | ClientError::Refused(m)
+            | ClientError::ResumeGone(m)
+            | ClientError::Other(m) => f.write_str(m),
         }
     }
 }
@@ -38,6 +41,8 @@ impl std::fmt::Display for ClientError {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grant {
     pub id: String,
+    /// The secret that re-adopts the lease with `resume_id`; None from a gpuq that predates it.
+    pub resume_token: Option<String>,
     /// The yield signal gpuq is configured with (if it says).
     pub yield_signal: Option<String>,
     /// The card the lease is on (several joined with commas); None from a gpuq that predates
@@ -208,7 +213,14 @@ impl LeaseStream {
         if resp.status != StatusCode::OK {
             let status = resp.status;
             let text = read_all(resp).await;
-            return Err(ClientError::Refused(refused(status, &text, &found)));
+            let code = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_owned));
+            let msg = refused(status, &text, &found);
+            return Err(match code.as_deref() {
+                Some("resume_unknown" | "resume_revoked") => ClientError::ResumeGone(msg),
+                _ => ClientError::Refused(msg),
+            });
         }
         Ok(LeaseStream {
             resp,
@@ -255,6 +267,10 @@ fn parse_event(raw: &[u8]) -> Event {
         Some("granted") => match v.get("id").and_then(Value::as_str) {
             Some(id) => Event::Granted(Grant {
                 id: id.to_owned(),
+                resume_token: v
+                    .get("resume_token")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 yield_signal: v
                     .get("yield_signal")
                     .and_then(Value::as_str)

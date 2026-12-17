@@ -147,6 +147,8 @@ struct Session {
     addr: String,
     body: Value,
     id: String,
+    /// The secret that proves this lease is ours when re-adopting it.
+    resume_token: Option<String>,
     /// The yield signal gpuq announced with the grant.
     yield_signal: Option<String>,
     /// The cards the lease is on, and the environment that points a program at them.
@@ -180,7 +182,7 @@ impl Session {
         loop {
             tokio::select! {
                 ev = stream.next() => match ev {
-                    Ok(Some(Event::Granted(Grant { id, yield_signal, card, cards, env }))) => {
+                    Ok(Some(Event::Granted(Grant { id, resume_token, yield_signal, card, cards, env }))) => {
                         if told {
                             say(&format!("granted {id} after {:.0}s", t0.elapsed().as_secs_f64()));
                         }
@@ -188,6 +190,7 @@ impl Session {
                             addr: addr.to_owned(),
                             body,
                             id,
+                            resume_token,
                             yield_signal,
                             card,
                             cards,
@@ -232,13 +235,22 @@ impl Session {
                     }
                 }
             }
-            self.stream = Some(self.readopt().await);
+            match self.readopt().await {
+                Readopt::Stream(stream) => self.stream = Some(stream),
+                Readopt::Gone => {
+                    self.revoked = true;
+                    return Ask::Revoked;
+                }
+            }
         }
     }
 
-    async fn readopt(&self) -> LeaseStream {
+    async fn readopt(&self) -> Readopt {
         let mut body = self.body.clone();
         body["resume_id"] = json!(self.id);
+        if let Some(t) = &self.resume_token {
+            body["resume_token"] = json!(t);
+        }
         // Adopt on the cards that were granted, not on "any".
         if let Some(obj) = body.as_object_mut() {
             if self.cards.len() > 1 {
@@ -251,21 +263,33 @@ impl Session {
             }
         }
         loop {
-            if let Ok(mut stream) = LeaseStream::open(&self.addr, &body).await {
-                loop {
+            match LeaseStream::open(&self.addr, &body).await {
+                Ok(mut stream) => loop {
                     match stream.next().await {
                         Ok(Some(Event::Granted(..))) => {
                             say(&format!("re-adopted {}", self.id));
-                            return stream;
+                            return Readopt::Stream(stream);
                         }
                         Ok(Some(_)) => {}
                         _ => break,
                     }
+                },
+                Err(ClientError::ResumeGone(m)) => {
+                    say(&format!("lease can no longer be re-adopted: {m}"));
+                    return Readopt::Gone;
                 }
+                Err(_) => {}
             }
             tokio::time::sleep(READOPT_EVERY).await;
         }
     }
+}
+
+/// Result of trying to re-adopt a lost lease.
+enum Readopt {
+    Stream(LeaseStream),
+    /// The capability was revoked or expired; stop trying and tell the job.
+    Gone,
 }
 
 /// `wait_yield` for a session that may not exist (fallback mode).

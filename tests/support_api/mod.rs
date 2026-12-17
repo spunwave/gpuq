@@ -321,6 +321,16 @@ impl Events {
         seen.last().unwrap()["id"].as_str().unwrap().to_owned()
     }
 
+    /// The lease id and its resume secret, once granted.
+    pub async fn granted_with_token(&mut self) -> (String, String) {
+        let seen = self.until("granted").await;
+        let g = seen.last().unwrap();
+        (
+            g["id"].as_str().unwrap().to_owned(),
+            g["resume_token"].as_str().unwrap().to_owned(),
+        )
+    }
+
     /// Close the connection.
     pub fn close(self) {}
 }

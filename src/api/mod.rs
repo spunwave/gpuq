@@ -609,22 +609,33 @@ impl Api {
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
         }
-        if lease_req.resume_id.is_none() {
-            match self.arbiter.check_denied(&lease_req.class).await {
-                Err(e @ ArbiterError::Denied(_)) => {
-                    return json_resp(
-                        StatusCode::CONFLICT,
-                        json!({"error": e.to_string(), "denied": true}),
-                    )
-                }
-                Err(e) => {
-                    return json_resp(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error": e.to_string()}),
-                    )
-                }
-                Ok(()) => {}
+        if lease_req.resume_id.is_some() {
+            if let Err(e) = self.arbiter.check_resume(&lease_req).await {
+                // `code` lets clients tell "never again" from "not now" without parsing text.
+                let (status, code) = match e {
+                    ArbiterError::LeaseAlreadyActive(_) => (StatusCode::CONFLICT, "lease_active"),
+                    ArbiterError::ResumeRevoked(_) => (StatusCode::CONFLICT, "resume_revoked"),
+                    ArbiterError::ResumeUnknown => (StatusCode::BAD_REQUEST, "resume_unknown"),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                };
+                return json_resp(status, json!({"error": e.to_string(), "code": code}));
             }
+        }
+        // A resumed lease queues again like any other, so its class's `deny` applies too.
+        match self.arbiter.check_denied(&lease_req.class).await {
+            Err(e @ ArbiterError::Denied(_)) => {
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    json!({"error": e.to_string(), "denied": true}),
+                )
+            }
+            Err(e) => {
+                return json_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": e.to_string()}),
+                )
+            }
+            Ok(()) => {}
         }
         let (tx, rx) = mpsc::channel(8);
         let task = tokio::spawn(lease_stream(
@@ -656,7 +667,7 @@ struct RawLease {
 }
 
 /// `class` (default batch), `label` (or `name`), `vram`/`vram_mib`,
-/// `yieldable`, `pid`, `resume_id` and the card fields.
+/// `yieldable`, `pid`, `resume_id`/`resume_token` and the card fields.
 fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
     let v: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let obj = v.as_object().ok_or("body must be a JSON object")?;
@@ -693,6 +704,7 @@ fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
         Some(Value::String(_)) => None,
         Some(v) => return Err(format!("bad resume_id {v}")),
     };
+    let resume_token = text("resume_token")?.filter(|t| !t.is_empty());
     let card = parse_cards(obj)?;
     let name = match text("label")? {
         Some(l) => l,
@@ -712,6 +724,7 @@ fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
             pid,
             card,
             resume_id,
+            resume_token,
         },
         yieldable,
         vram,
@@ -1042,6 +1055,7 @@ async fn lease_stream(
     let mut granted = json!({
         "event": "granted",
         "id": lease.id(),
+        "resume_token": lease.resume_token(),
         "card": lease.card(),
         "cards": lease.cards(),
         "env": env,

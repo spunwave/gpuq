@@ -363,6 +363,79 @@ async fn sigterm_exits_zero_quickly_and_drops_open_leases() {
     let _ = hold.kill().await;
 }
 
+/// Start the daemon of `setup`, with or without a state dir.
+async fn start_daemon(setup: &Setup, cfg: &Path, state_dir: bool) -> Daemon {
+    if state_dir {
+        return Daemon::start(setup, cfg).await;
+    }
+    let mut cmd = gpuq(&["daemon", "-c", cfg.to_str().unwrap()]);
+    cmd.env_remove("HOME").env_remove("XDG_STATE_HOME");
+    let d = Daemon {
+        child: cmd.spawn().unwrap(),
+        api: setup.api(),
+        gate: format!("127.0.0.1:{}", setup.gate_port),
+        state: setup.dir.path().to_path_buf(),
+    };
+    d.wait_healthy().await;
+    d
+}
+
+/// `gpuq run` keeps its job and re-adopts its lease across a daemon restart: checked with
+/// its secret when the daemon has a state dir, taken on trust when it has none.
+async fn run_survives_a_daemon_restart(state_dir: bool) {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let cfg = setup.config(&fake.url(), "");
+    let daemon = start_daemon(&setup, &cfg, state_dir).await;
+    let (ready, stop) = (setup.path("ready"), setup.path("stop"));
+    let script = r#"echo up > "$READY"; while [ ! -e "$STOP" ]; do sleep 0.05; done"#;
+    let mut cmd = daemon.cli(&[
+        "run", "--vram", "1G", "--name", "survivor", "--", "sh", "-c", script,
+    ]);
+    cmd.env("READY", &ready).env("STOP", &stop);
+    let child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "job never started");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let id = daemon.status_json().await["leases"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(daemon.terminate().await, 0);
+    let daemon = start_daemon(&setup, &cfg, state_dir).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = daemon.status_json().await;
+        if st["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["id"] == id.as_str())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "lease {id} not re-adopted: {st}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(&stop, "").unwrap();
+    let d = finish(child).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.err.contains("re-adopted"), "{}", d.err);
+    assert_eq!(daemon.terminate().await, 0);
+}
+
+#[tokio::test]
+async fn run_re_adopts_after_a_daemon_restart() {
+    run_survives_a_daemon_restart(true).await;
+}
+
+#[tokio::test]
+async fn run_re_adopts_after_a_daemon_restart_without_a_state_dir() {
+    run_survives_a_daemon_restart(false).await;
+}
+
 #[tokio::test]
 async fn sighup_is_ignored() {
     let fake = FakeLlamaSwap::start().await;

@@ -259,6 +259,7 @@ impl Adapter {
             name: LEASE_NAME.into(),
             pid: None,
             resume_id: None,
+            resume_token: None,
             card: c.card.clone().map_or(CardSel::Primary, CardSel::Named),
         };
         let http = reqwest::Client::builder()

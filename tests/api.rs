@@ -232,16 +232,110 @@ async fn client_leaving_while_queued_leaves_the_queue() {
 }
 
 #[tokio::test]
-async fn resumed_lease_keeps_its_id() {
+async fn lease_readopts_after_connection_loss() {
     let api = api().await;
     let mut ev = api
-        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "old", "resume_id": "abc123"}))
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "old"}))
         .await;
-    assert_eq!(ev.granted().await, "abc123");
+    let (id, token) = ev.granted_with_token().await;
+    ev.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+    // The id alone (it shows in /status) is not enough.
+    let (status, v) = api
+        .post_lease_raw(json!({"class": "batch", "vram_mib": 1000, "resume_id": id.as_str()}))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["code"], "resume_unknown", "{v}");
+    let (_, st) = api.get("/status").await;
+    assert!(!st.contains(&token), "{st}");
+    let mut again = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "old",
+                         "resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(again.granted_with_token().await, (id.clone(), token));
     let st = api.rig.status().await;
     assert_eq!(st.leases.len(), 1);
-    assert_eq!(st.leases[0].id, "abc123");
+    assert_eq!(st.leases[0].id, id);
+    again.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+}
+
+#[tokio::test]
+async fn arbitrary_or_duplicate_resume_id_is_refused() {
+    let api = api().await;
+    let (status, v) = api
+        .post_lease_raw(json!({"class": "batch", "vram_mib": 1000, "resume_id": "L-old"}))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("resume_id"), "{v}");
+    assert_eq!(v["code"], "resume_unknown", "{v}");
+    let mut ev = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "active"}))
+        .await;
+    let (id, token) = ev.granted_with_token().await;
+    let (status, v) = api
+        .post_lease_raw(json!({"resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["code"], "lease_active", "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("already active"),
+        "{v}"
+    );
+    assert_eq!(api.rig.status().await.leases.len(), 1);
     ev.close();
+}
+
+#[tokio::test]
+async fn resume_after_revocation_is_refused() {
+    let api = api().await;
+    let mut ev = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "revoked"}))
+        .await;
+    let (id, token) = ev.granted_with_token().await;
+    let (status, v) = api.post("/release", json!({"id": id.as_str()})).await;
+    assert_eq!(status, 200, "{v}");
+    ev.until("revoked").await;
+    let (status, v) = api
+        .post_lease_raw(json!({"resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["code"], "resume_revoked", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("revoked"), "{v}");
+    assert!(api.rig.status().await.leases.is_empty());
+}
+
+#[tokio::test]
+async fn resume_while_cards_busy_requeues_without_overlapping() {
+    let api = api().await;
+    let mut first = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "job"}))
+        .await;
+    let (id, token) = first.granted_with_token().await;
+    first.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+    let mut busy = api
+        .lease_ok(json!({"class": "batch", "vram": "all", "name": "busy"}))
+        .await;
+    busy.granted().await;
+    let mut again = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "job",
+                         "resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(again.event().await, "queued");
+    assert!(
+        status_within(&api.rig, PING * 3, |s| s.queue.len() == 1
+            && s.leases.len() == 1)
+        .await
+    );
+    assert_eq!(api.rig.status().await.leases[0].name, "busy");
+    busy.close();
+    let seen = again.until("granted").await;
+    assert_eq!(seen.last().unwrap()["id"], id.as_str());
+    let st = api.rig.status().await;
+    assert_eq!(st.leases.len(), 1);
+    assert_eq!(st.leases[0].id, id);
+    again.close();
     assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
 }
 
@@ -361,11 +455,15 @@ async fn a_lease_pinned_to_gpu1_is_granted_there_with_its_env() {
     assert_eq!(st.leases[0].card, "gpu1");
     // Re-adopting with the same card keeps it there.
     let id = granted["id"].as_str().unwrap().to_owned();
+    let token = granted["resume_token"].as_str().unwrap().to_owned();
     ev.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
     let mut again = api
-        .lease_ok(json!({"vram_mib": 1000, "card": "gpu1", "resume_id": id}))
+        .lease_ok(json!({"vram_mib": 1000, "card": "gpu1",
+                         "resume_id": id.as_str(), "resume_token": token.as_str()}))
         .await;
     assert_eq!(again.until("granted").await.pop().unwrap()["card"], "gpu1");
+    again.close();
 }
 
 // ---------------------------------------------------------------------- several cards

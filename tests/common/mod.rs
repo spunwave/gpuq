@@ -397,6 +397,7 @@ pub fn request(class: &str, vram: Vram, yieldable: bool, name: &str) -> LeaseReq
         name: name.into(),
         pid: None,
         resume_id: None,
+        resume_token: None,
         card: CardSel::Primary,
     }
 }
