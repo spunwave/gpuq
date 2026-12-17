@@ -7,6 +7,7 @@
 //! gpuq daemon [-c config] [-v]
 //! gpuq check-config [-c config] [--strict]
 //! gpuq status [--json]
+//! gpuq top [-n SECS]
 //! gpuq run [--class C] [--label TEXT] [--vram 8G|all] [--card NAME|LIST|all|any | --cards N] [--yieldable] [--fallback] [--name N] -- cmd ...
 //! gpuq hold [--class C] [--label TEXT] [--vram all] [--card NAME|LIST|all|any | --cards N] [--name N]
 //! gpuq desktop [status [--json] | release [--force] | restore [--hold SECS]]
@@ -20,6 +21,7 @@ mod daemon;
 mod desktop;
 mod run;
 mod status;
+mod top;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -105,6 +107,13 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show the status live in the terminal, and end leases, hold the card, list processes
+    /// or reload from there (press ? for the keys).
+    Top {
+        /// Seconds between refreshes.
+        #[arg(short = 'n', long, default_value_t = 1.0, value_name = "SECS")]
+        interval: f64,
+    },
     /// Explain a lease or queued job: what it holds or waits for, and why.
     Why {
         /// Lease id, name or class.
@@ -156,6 +165,7 @@ pub fn main() -> ExitCode {
         Cmd::Reload => block_on(simple(&api, "/reload", json!({}))),
         Cmd::Why { who } => block_on(status::why(&api, &who)),
         Cmd::Procs { json } => block_on(status::procs(&api, json)),
+        Cmd::Top { interval } => top::top(&api, interval),
         Cmd::Desktop { action } => block_on(desktop::desktop(&api, action)),
         Cmd::ScanDrm { sysfs, pci } => desktop::scan_drm(&sysfs, &pci),
     }

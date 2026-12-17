@@ -23,6 +23,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gpuq reload` and SIGHUP re-read the config and apply classes, class rules and scheduling
   settings; other changed sections are named as needing a restart.
 - `gpuq why ID|NAME|CLASS` explains a lease or a queued job.
+- `gpuq top`: the status live in the terminal (cards' VRAM, leases, queue, holds, queue
+  waits, recent events), with keys to explain a row, end a lease or drop a queued job, hold
+  the card until released, list the processes with VRAM and reload the config.
 - `gpuq procs` (`GET /procs`) lists the processes with VRAM on each card and the lease each
   belongs to; `[api] procs_elevate` lets it see other users' processes.
 - `GET /status` carries `schema` and `version`; queue entries show `max_wait_s` and

@@ -68,11 +68,18 @@ pub async fn procs(addr: &str, json: bool) -> ExitCode {
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-        return ExitCode::SUCCESS;
+    } else {
+        print!("{}", procs_text(&v));
     }
+    ExitCode::SUCCESS
+}
+
+/// The text form of a `/procs` answer.
+pub(super) fn procs_text(v: &Value) -> String {
+    let mut out = String::new();
     for (card, holders) in v.as_object().into_iter().flatten() {
         if let Some(e) = holders.get("error").and_then(Value::as_str) {
-            println!("{card}: cannot scan: {e}");
+            out.push_str(&format!("{card}: cannot scan: {e}\n"));
             continue;
         }
         let (mut leased, mut other) = (0, 0);
@@ -83,17 +90,19 @@ pub async fn procs(addr: &str, json: bool) -> ExitCode {
                 Some(_) => leased += mib,
                 None => other += mib,
             }
-            println!(
-                "{card} {:>7} {:<16} {:>6} MiB  {}",
+            out.push_str(&format!(
+                "{card} {:>7} {:<16} {:>6} MiB  {}\n",
                 n(h, "pid"),
                 s(h, "comm"),
                 mib,
                 lease.unwrap_or("no lease")
-            );
+            ));
         }
-        println!("{card}: {leased} MiB under leases, {other} MiB without a lease");
+        out.push_str(&format!(
+            "{card}: {leased} MiB under leases, {other} MiB without a lease\n"
+        ));
     }
-    ExitCode::SUCCESS
+    out
 }
 
 fn arr_of(v: &Value) -> &[Value] {
@@ -101,7 +110,7 @@ fn arr_of(v: &Value) -> &[Value] {
 }
 
 /// `game/steam granted (L1-3), until `gpuq release --owner steam`, since 18:40 (2h05m)`.
-fn hold_text(h: &Value) -> String {
+pub(super) fn hold_text(h: &Value) -> String {
     let since = n(h, "since");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -126,7 +135,7 @@ fn hold_text(h: &Value) -> String {
     )
 }
 
-fn explain(st: &Value, who: &str) -> String {
+pub(super) fn explain(st: &Value, who: &str) -> String {
     let hit = |v: &Value| s(v, "id") == who || s(v, "name") == who || s(v, "class") == who;
     let mut out = String::new();
     for h in arr(st, "holds")
@@ -188,11 +197,11 @@ fn explain(st: &Value, who: &str) -> String {
     out
 }
 
-fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(super) fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("?")
 }
 
-fn n(v: &Value, key: &str) -> u64 {
+pub(super) fn n(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
@@ -356,7 +365,7 @@ fn render(st: &Value) -> String {
 }
 
 /// Local wall-clock time of a Unix timestamp, as HH:MM:SS.
-fn clock(t: u64) -> String {
+pub(super) fn clock(t: u64) -> String {
     #[cfg(unix)]
     {
         use nix::libc;
@@ -393,14 +402,14 @@ fn card_line(c: &Value) -> String {
     )
 }
 
-fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+pub(super) fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
 /// `state   backlog N   queues paused by gpuq   error` for the `immich` object.
-fn immich_line(im: &Value) -> String {
+pub(super) fn immich_line(im: &Value) -> String {
     let mut line = s(im, "state").to_owned();
     if let Some(b) = im.get("backlog").and_then(Value::as_u64) {
         line.push_str(&format!("   backlog {b}"));
@@ -415,7 +424,7 @@ fn immich_line(im: &Value) -> String {
 }
 
 /// `2 llm requests for strata-iq3s behind recorder (qwen3.8-27b-rec) for 1m5s`.
-fn hold_line(h: &Value) -> String {
+pub(super) fn hold_line(h: &Value) -> String {
     let models: Vec<&str> = arr(h, "models").iter().filter_map(Value::as_str).collect();
     let held = n(h, "held");
     format!(
@@ -474,7 +483,7 @@ pub(super) fn check_line(c: &Value) -> String {
 }
 
 /// `45s`, `2m5s`, `3h4m`.
-fn age(s: u64) -> String {
+pub(super) fn age(s: u64) -> String {
     match s {
         0..=59 => format!("{s}s"),
         60..=3599 => format!("{}m{}s", s / 60, s % 60),
@@ -483,7 +492,7 @@ fn age(s: u64) -> String {
 }
 
 /// `model (state)` for one entry of the backend's model list.
-fn model_line(m: &Value) -> String {
+pub(super) fn model_line(m: &Value) -> String {
     match m {
         Value::String(name) => name.clone(),
         _ => {

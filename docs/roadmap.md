@@ -39,7 +39,8 @@ card, release a lease or ask a job to yield, so day-to-day use does not need the
 ship inside the binary (no separate frontend build) and stay on loopback by default, like the
 API itself. `GET /status` already returns most of what it needs.
 
-Today: `gpuq status`, or `GET /status` on the control API.
+Today: `gpuq top` in a terminal (the same view, refreshed every second, with release, hold,
+procs and reload on keys), `gpuq status`, or `GET /status` on the control API.
 
 ## Metrics
 

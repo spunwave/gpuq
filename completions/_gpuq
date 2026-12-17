@@ -108,6 +108,15 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(top)
+_arguments "${_arguments_options[@]}" : \
+'-n+[Seconds between refreshes]:SECS:_default' \
+'--interval=[Seconds between refreshes]:SECS:_default' \
+'--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (why)
 _arguments "${_arguments_options[@]}" : \
 '--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
@@ -247,6 +256,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(top)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (why)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -310,6 +323,7 @@ _gpuq_commands() {
 'hold:Hold a lease until Ctrl-C' \
 'release:End someone'\''s lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its \`gpuq run\` asks the job to stop' \
 'procs:List the processes using VRAM on each card and the lease each belongs to, so GPU use without a lease shows up. Scans once, when asked' \
+'top:Show the status live in the terminal, and end leases, hold the card, list processes or reload from there (press ? for the keys)' \
 'why:Explain a lease or queued job\: what it holds or waits for, and why' \
 'reload:Re-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart' \
 'desktop:Show or change what gpuq does with the desktop (\[desktop\] in the config)' \
@@ -393,6 +407,7 @@ _gpuq__help_commands() {
 'hold:Hold a lease until Ctrl-C' \
 'release:End someone'\''s lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its \`gpuq run\` asks the job to stop' \
 'procs:List the processes using VRAM on each card and the lease each belongs to, so GPU use without a lease shows up. Scans once, when asked' \
+'top:Show the status live in the terminal, and end leases, hold the card, list processes or reload from there (press ? for the keys)' \
 'why:Explain a lease or queued job\: what it holds or waits for, and why' \
 'reload:Re-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart' \
 'desktop:Show or change what gpuq does with the desktop (\[desktop\] in the config)' \
@@ -475,6 +490,11 @@ _gpuq__help__status_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq help status commands' commands "$@"
 }
+(( $+functions[_gpuq__help__top_commands] )) ||
+_gpuq__help__top_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq help top commands' commands "$@"
+}
 (( $+functions[_gpuq__help__why_commands] )) ||
 _gpuq__help__why_commands() {
     local commands; commands=()
@@ -514,6 +534,11 @@ _gpuq__scan-drm_commands() {
 _gpuq__status_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq status commands' commands "$@"
+}
+(( $+functions[_gpuq__top_commands] )) ||
+_gpuq__top_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq top commands' commands "$@"
 }
 (( $+functions[_gpuq__why_commands] )) ||
 _gpuq__why_commands() {

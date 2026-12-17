@@ -49,6 +49,9 @@ _gpuq() {
             gpuq,status)
                 cmd="gpuq__status"
                 ;;
+            gpuq,top)
+                cmd="gpuq__top"
+                ;;
             gpuq,why)
                 cmd="gpuq__why"
                 ;;
@@ -109,6 +112,9 @@ _gpuq() {
             gpuq__help,status)
                 cmd="gpuq__help__status"
                 ;;
+            gpuq__help,top)
+                cmd="gpuq__help__top"
+                ;;
             gpuq__help,why)
                 cmd="gpuq__help__why"
                 ;;
@@ -128,7 +134,7 @@ _gpuq() {
 
     case "${cmd}" in
         gpuq)
-            opts="-h -V --api --help --version daemon check-config status run hold release procs why reload desktop scan-drm help"
+            opts="-h -V --api --help --version daemon check-config status run hold release procs top why reload desktop scan-drm help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -344,7 +350,7 @@ _gpuq() {
             return 0
             ;;
         gpuq__help)
-            opts="daemon check-config status run hold release procs why reload desktop scan-drm help"
+            opts="daemon check-config status run hold release procs top why reload desktop scan-drm help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -540,6 +546,20 @@ _gpuq() {
             return 0
             ;;
         gpuq__help__status)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        gpuq__help__top)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -750,6 +770,32 @@ _gpuq() {
                 return 0
             fi
             case "${prev}" in
+                --api)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        gpuq__top)
+            opts="-n -h --interval --api --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --interval)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -n)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --api)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
