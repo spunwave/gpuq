@@ -38,7 +38,9 @@ pub fn top(addr: &str, interval: f64) -> ExitCode {
         say("top needs a terminal; use `gpuq status` (or `--json`) in scripts");
         return ExitCode::FAILURE;
     }
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    // Requests run on a worker thread, so a slow or absent gpuq never freezes the screen.
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
     {
@@ -48,6 +50,12 @@ pub fn top(addr: &str, interval: f64) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // SIGTERM, SIGHUP or SIGQUIT end the loop like `q`, so the terminal is restored.
+    if let Err(e) = rt.block_on(watch_signals(tx.clone())) {
+        say(&format!("cannot watch signals: {e}"));
+        return ExitCode::FAILURE;
+    }
     let every = Duration::from_secs_f64(interval.max(0.2));
     let mut term = match ratatui::try_init() {
         Ok(t) => t,
@@ -56,8 +64,9 @@ pub fn top(addr: &str, interval: f64) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let res = run_loop(&rt, &mut term, App::new(addr), every);
+    let res = run_loop(&rt, &mut term, App::new(addr), every, tx, rx);
     ratatui::restore();
+    rt.shutdown_background();
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -67,37 +76,89 @@ pub fn top(addr: &str, interval: f64) -> ExitCode {
     }
 }
 
+/// What the worker thread sends back to the UI loop.
+enum Back {
+    Status(Result<Value, String>),
+    Done(Result<Done, String>),
+    Quit,
+}
+
+async fn watch_signals(tx: std::sync::mpsc::Sender<Back>) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut quit = signal(SignalKind::quit())?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+            _ = quit.recv() => {}
+        }
+        let _ = tx.send(Back::Quit);
+    });
+    Ok(())
+}
+
+/// How often the loop looks for answers from the worker while no key is pressed.
+const TICK: Duration = Duration::from_millis(50);
+
 fn run_loop(
     rt: &tokio::runtime::Runtime,
     term: &mut DefaultTerminal,
     mut app: App,
     every: Duration,
+    tx: std::sync::mpsc::Sender<Back>,
+    rx: std::sync::mpsc::Receiver<Back>,
 ) -> std::io::Result<()> {
     let mut next = Instant::now();
+    // One status request at a time; the next one is asked for `every` after it answers.
+    let mut polling = false;
+    let mut dirty = true;
     loop {
-        if Instant::now() >= next {
-            let r = rt.block_on(get(&app.addr, "/status"));
-            app.update(r);
-            next = Instant::now() + every;
+        if !polling && Instant::now() >= next {
+            polling = true;
+            let (tx, addr) = (tx.clone(), app.addr.clone());
+            rt.spawn(async move {
+                let _ = tx.send(Back::Status(get(&addr, "/status").await));
+            });
         }
-        term.draw(|f| app.draw(f))?;
-        if !event::poll(next.saturating_duration_since(Instant::now()))? {
-            continue;
-        }
-        if let Event::Key(k) = event::read()? {
-            if k.kind != KeyEventKind::Press {
-                continue;
-            }
-            match app.key(k) {
-                Step::Quit => return Ok(()),
-                Step::Send(req) => {
-                    let r = rt.block_on(perform(&app.addr, &req));
+        while let Ok(back) = rx.try_recv() {
+            match back {
+                Back::Status(r) => {
+                    app.update(r);
+                    polling = false;
+                    next = Instant::now() + every;
+                }
+                Back::Done(r) => {
                     app.done(r);
                     // Show the effect at once.
                     next = Instant::now();
                 }
-                Step::None => {}
+                Back::Quit => return Ok(()),
             }
+            dirty = true;
+        }
+        if dirty {
+            term.draw(|f| app.draw(f))?;
+            dirty = false;
+        }
+        if !event::poll(TICK)? {
+            continue;
+        }
+        dirty = true;
+        match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Press => match app.key(k) {
+                Step::Quit => return Ok(()),
+                Step::Send(req) => {
+                    app.note = Some(("sent; waiting for gpuq".into(), false));
+                    let (tx, addr) = (tx.clone(), app.addr.clone());
+                    rt.spawn(async move {
+                        let _ = tx.send(Back::Done(perform(&addr, &req).await));
+                    });
+                }
+                Step::None => {}
+            },
+            _ => {}
         }
     }
 }
