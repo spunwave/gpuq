@@ -139,6 +139,33 @@ async fn malformed_request_is_rejected() {
 }
 
 #[tokio::test]
+async fn oversized_vram_request_is_rejected() {
+    let api = api().await;
+    let over = TOTAL_MIB - 256 + 1;
+    let (status, body) = api
+        .post_lease_raw(json!({"class": "batch", "vram_mib": over}))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let err = body["error"].as_str().unwrap();
+    assert!(
+        err.contains("exceeds") && err.contains("usable") && err.contains("gpu0"),
+        "{err}"
+    );
+    assert!(api.rig.status().await.queue.is_empty());
+    let (status, body) = api
+        .post(
+            "/hold",
+            json!({"class": "batch", "name": "huge", "vram_mib": over}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("exceeds"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn status_endpoint() {
     let api = api().await;
     let (code, text) = api.get("/status").await;

@@ -562,10 +562,15 @@ struct SavedResume {
 
 /// An LLM request is held back by any waiting job that outranks it and could take one of the
 /// cards its model needs. Jobs for other cards do not count.
-fn blocked(waiters: &[Waiter], key: (u32, u64), cards: &[usize], steer: &[bool]) -> bool {
+fn blocked(
+    waiters: &[Waiter],
+    key: (u32, u64),
+    cards: &[usize],
+    mut can_use: impl FnMut(&Waiter, usize) -> bool,
+) -> bool {
     waiters
         .iter()
-        .any(|w| !w.is_llm() && w.key() < key && cards.iter().any(|&c| w.can_use(c, steer)))
+        .any(|w| !w.is_llm() && w.key() < key && cards.iter().any(|&c| can_use(w, c)))
 }
 
 /// What a card needs to decide whether a request fits.
@@ -1064,6 +1069,70 @@ impl Actor {
             .saturating_sub(used)
     }
 
+    /// The most VRAM a lease may declare on `card`: the card's size minus its margin.
+    /// None before the first good reading.
+    fn usable_total(&self, card: usize) -> Option<Mib> {
+        self.cards[card]
+            .total
+            .map(|total| total.saturating_sub(self.cards[card].limits.margin_mib))
+    }
+
+    /// Whether `want` could fit on `card` with no lease held, counting the VRAM that stays
+    /// in use without leases. Unknown card size: assume it may fit.
+    fn fits_empty(&self, card: usize, want: Vram) -> bool {
+        match want {
+            Vram::WholeCard => true,
+            Vram::Mib(m) => self.usable_total(card).map_or(true, |total| {
+                let c = &self.cards[card];
+                let stays = c.baseline.or(c.floor).unwrap_or(0);
+                total.saturating_sub(stays) >= m
+            }),
+        }
+    }
+
+    /// Whether `want` is larger than everything `card` could ever offer a lease.
+    fn oversized(&self, card: usize, want: Vram) -> bool {
+        match want {
+            Vram::WholeCard => false,
+            Vram::Mib(m) => self.usable_total(card).is_some_and(|total| m > total),
+        }
+    }
+
+    /// Whether a waiter can ever fit somewhere in its target: an oversized job must not
+    /// block lower-priority work on a card it can never use.
+    fn waiter_can_use_eventually(&self, card: usize, w: &Waiter) -> bool {
+        if !w.can_use(card, &self.steer) {
+            return false;
+        }
+        let Some(vram) = w.vram() else {
+            return true;
+        };
+        let fits = |c: usize| !self.oversized(c, vram);
+        match &w.target {
+            Target::Card(c) => *c == card && fits(*c),
+            Target::Set(s) => s.iter().all(|&c| fits(c)),
+            Target::Any => fits(card),
+            Target::Count(n) => {
+                fits(card)
+                    && (0..self.cards.len())
+                        .filter(|&c| self.steer[c] && fits(c))
+                        .count()
+                        >= *n
+            }
+        }
+    }
+
+    /// Whether a job could fit on an empty card, or an untried offload hook could free the
+    /// VRAM that stays in use there.
+    fn fits_empty_or_offload(&self, card: usize, want: Vram, seq: u64) -> bool {
+        if self.fits_empty(card, want) {
+            return true;
+        }
+        !self.oversized(card, want)
+            && self.hook.is_some()
+            && !self.cards[card].offload_tried.contains(&seq)
+    }
+
     /// The cards a model runs on: its own list from the config, else the home cards, plus the
     /// fewest other cards (largest first) that make room for the VRAM it needs.
     fn placement(&self, model: &str) -> Vec<usize> {
@@ -1188,6 +1257,9 @@ impl Actor {
             Msg::Denied(class, reply) => {
                 let _ = reply.send(self.denied(&class));
             }
+            Msg::CheckVram { sel, vram, reply } => {
+                let _ = reply.send(self.check_vram(&sel, vram));
+            }
             Msg::Revoke(who, reply) => {
                 let _ = reply.send(self.revoke(&who));
             }
@@ -1216,7 +1288,7 @@ impl Actor {
         let behind = self.held_behind(&model, prio, Instant::now());
         if in_llm
             && behind.is_none()
-            && !blocked(&self.waiters, (prio, seq), &cards, &self.steer)
+            && !self.blocked((prio, seq), &cards)
             && !self.needs_slot_restore(&model)
         {
             if reply.send(()).is_ok() {
@@ -1367,6 +1439,63 @@ impl Actor {
             CardSel::Count(n) => Target::Count(*n),
             CardSel::Set(names) => set(dedup(names.iter().filter_map(|n| self.index(n)))),
             CardSel::All => set((0..self.cards.len()).collect()),
+        }
+    }
+
+    /// Whether a lease of `vram` on `sel` could fit on the selected card(s) even when empty.
+    fn check_vram(&self, sel: &CardSel, vram: Vram) -> Result<(), ArbiterError> {
+        let Vram::Mib(m) = vram else {
+            return Ok(());
+        };
+        let target = self.resolve(sel);
+        let fail = |card: String, usable: Mib| ArbiterError::VramTooLarge {
+            requested: m,
+            usable,
+            card,
+        };
+        match &target {
+            Target::Card(c) => match self.usable_total(*c) {
+                Some(usable) if m > usable => Err(fail(self.cards[*c].name.clone(), usable)),
+                _ => Ok(()),
+            },
+            Target::Set(s) => {
+                for &c in s {
+                    if let Some(usable) = self.usable_total(c) {
+                        if m > usable {
+                            return Err(fail(self.cards[c].name.clone(), usable));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Target::Any | Target::Count(_) => {
+                let need = target.need();
+                let steer: Vec<usize> = (0..self.cards.len()).filter(|&c| self.steer[c]).collect();
+                let mut usable = 0;
+                let mut ok = 0;
+                let mut unknown = 0;
+                for &c in &steer {
+                    match self.usable_total(c) {
+                        None => unknown += 1,
+                        Some(u) => {
+                            usable = usable.max(u);
+                            if m <= u {
+                                ok += 1;
+                            }
+                        }
+                    }
+                }
+                if ok >= need || ok + unknown >= need {
+                    return Ok(());
+                }
+                let card = match target {
+                    Target::Any if steer.len() == 1 => self.cards[steer[0]].name.clone(),
+                    Target::Any => "any card".to_owned(),
+                    Target::Count(_) => format!("{need} cards"),
+                    Target::Card(_) | Target::Set(_) => unreachable!(),
+                };
+                Err(fail(card, usable))
+            }
         }
     }
 
@@ -2108,12 +2237,19 @@ impl Actor {
         self.cards[card].offload_tried.clear();
     }
 
+    /// Whether a job waiter that outranks `key` could take one of `cards`.
+    fn blocked(&self, key: (u32, u64), cards: &[usize]) -> bool {
+        blocked(&self.waiters, key, cards, |w, c| {
+            self.waiter_can_use_eventually(c, w)
+        })
+    }
+
     /// The best waiter that can use `card`.
     fn top_for(&self, card: usize) -> Option<usize> {
         self.waiters
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.can_use(card, &self.steer))
+            .filter(|(_, w)| self.waiter_can_use_eventually(card, w))
             .min_by_key(|(_, w)| w.key())
             .map(|(i, _)| i)
     }
@@ -2227,7 +2363,7 @@ impl Actor {
             {
                 continue;
             }
-            if blocked(&self.waiters, key, &cards, &self.steer) {
+            if self.blocked(key, &cards) {
                 continue;
             }
             if self.still_held(idx) {
@@ -2316,6 +2452,12 @@ impl Actor {
         if !self.ready_elsewhere(idx, &set, readings) {
             return false;
         }
+        // Do not unload the LLM for a job that could not fit on an empty card anyway.
+        if !self.could_fit_on_empty(idx, &set) {
+            let text = self.why_not_fit_empty(idx, l);
+            self.note(idx, l, text);
+            return false;
+        }
         if self.inflight > 0 {
             let text = format!("waiting for {} in-flight LLM request(s)", self.inflight);
             self.note(idx, l, text);
@@ -2375,6 +2517,41 @@ impl Actor {
             self.cards[c].state = State::Unloading { fx: None };
         }
         self.cards[set[0]].state = State::Unloading { fx: Some(fx) };
+    }
+
+    /// Whether waiter `idx` could fit on an empty card after the LLM is unloaded from `llm`.
+    fn could_fit_on_empty(&self, idx: usize, llm: &[usize]) -> bool {
+        let w = &self.waiters[idx];
+        let Some(vram) = w.vram() else {
+            return true;
+        };
+        let fits = |c: usize| self.fits_empty_or_offload(c, vram, w.seq);
+        match &w.target {
+            Target::Card(c) => fits(*c),
+            Target::Set(s) => s.iter().all(|&c| fits(c)),
+            Target::Any => llm.iter().any(|&c| self.steer[c] && fits(c)),
+            Target::Count(n) => {
+                let inside = llm.iter().filter(|&&c| self.steer[c] && fits(c)).count();
+                let outside = (0..self.cards.len())
+                    .filter(|&c| self.steer[c] && !llm.contains(&c) && fits(c))
+                    .count();
+                inside + outside >= *n
+            }
+        }
+    }
+
+    /// Why waiter `idx` cannot fit on an empty `card`.
+    fn why_not_fit_empty(&self, idx: usize, card: usize) -> String {
+        match self.waiters[idx].vram() {
+            Some(Vram::Mib(m)) => {
+                let c = &self.cards[card];
+                let total = c.total.unwrap_or(0).saturating_sub(c.limits.margin_mib);
+                let stays = c.baseline.or(c.floor).unwrap_or(0);
+                let usable = total.saturating_sub(stays);
+                format!("needs {m} MiB, only {usable} MiB usable on an empty card")
+            }
+            _ => "cannot fit on an empty card".to_owned(),
+        }
     }
 
     /// Whether a job that is first in line on an LLM card has the rest of its cards ready,
@@ -3266,20 +3443,22 @@ mod tests {
         let t = Target::Card(0);
         let steer = [true];
         let ws = [waiter(1, 5, true, t.clone()), waiter(2, 1, false, t)];
-        assert!(blocked(&ws, (10, 3), &[0], &steer)); // job outranks it
-        assert!(blocked(&ws, (5, 2), &[0], &steer)); // same priority, arrived first
-        assert!(!blocked(&ws, (5, 1), &[0], &steer)); // same priority, arrived earlier than the job
-        assert!(!blocked(&ws, (1, 9), &[0], &steer)); // the LLM waiter itself does not count
+        let can = |w: &Waiter, c: usize| w.can_use(c, &steer);
+        assert!(blocked(&ws, (10, 3), &[0], can)); // job outranks it
+        assert!(blocked(&ws, (5, 2), &[0], can)); // same priority, arrived first
+        assert!(!blocked(&ws, (5, 1), &[0], can)); // same priority, arrived earlier than the job
+        assert!(!blocked(&ws, (1, 9), &[0], can)); // the LLM waiter itself does not count
     }
 
     #[test]
     fn a_job_for_another_card_does_not_block_the_llm() {
         let steer = [true, true];
         let ws = [waiter(1, 1, true, Target::Card(1))];
-        assert!(!blocked(&ws, (5, 2), &[0], &steer));
-        assert!(blocked(&ws, (5, 2), &[1], &steer));
+        let can = |w: &Waiter, c: usize| w.can_use(c, &steer);
+        assert!(!blocked(&ws, (5, 2), &[0], can));
+        assert!(blocked(&ws, (5, 2), &[1], can));
         let ws = [waiter(1, 1, true, Target::Card(0))];
-        assert!(blocked(&ws, (5, 2), &[0], &steer));
+        assert!(blocked(&ws, (5, 2), &[0], can));
     }
 
     #[test]
@@ -3287,7 +3466,8 @@ mod tests {
         // card 0 has no env: an Any job cannot go there, so it cannot block card 0's LLM.
         let steer = [false, true];
         let ws = [waiter(1, 1, true, Target::Any)];
-        assert!(!blocked(&ws, (5, 2), &[0], &steer));
+        let can = |w: &Waiter, c: usize| w.can_use(c, &steer);
+        assert!(!blocked(&ws, (5, 2), &[0], can));
         assert!(Target::Any.can_use(1, &steer));
         assert!(!Target::Any.can_use(0, &steer));
         assert!(!Target::Any.can_use(7, &steer));
@@ -3297,8 +3477,9 @@ mod tests {
     fn an_llm_on_two_cards_is_blocked_by_a_job_for_either() {
         let steer = [true, true, true];
         let ws = [waiter(1, 1, true, Target::Card(1))];
-        assert!(blocked(&ws, (5, 2), &[0, 1], &steer));
-        assert!(!blocked(&ws, (5, 2), &[0, 2], &steer));
+        let can = |w: &Waiter, c: usize| w.can_use(c, &steer);
+        assert!(blocked(&ws, (5, 2), &[0, 1], can));
+        assert!(!blocked(&ws, (5, 2), &[0, 2], can));
     }
 
     #[test]

@@ -512,6 +512,18 @@ async fn an_unknown_card_exits_1() {
 }
 
 #[tokio::test]
+async fn an_oversized_vram_request_is_reported() {
+    let api = api().await;
+    let d = run(api.addr, &["run", "--vram", "25G", "--", "true"]).await;
+    assert_eq!(d.rc, 1, "{}", d.err);
+    assert!(
+        d.err.contains("exceeds") && d.err.contains("usable"),
+        "{}",
+        d.err
+    );
+}
+
+#[tokio::test]
 async fn status_with_one_card_has_no_card_lines() {
     let api = api().await;
     let d = run(api.addr, &["status"]).await;
