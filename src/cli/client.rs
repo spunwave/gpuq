@@ -62,6 +62,8 @@ pub enum Event {
     Yield,
     /// Someone else released the lease (`gpuq release`).
     Revoked,
+    /// Refused after it was queued (a holder's `deny`, or VRAM no card can offer).
+    Denied(String),
     Unknown,
 }
 
@@ -264,6 +266,12 @@ fn parse_event(raw: &[u8]) -> Event {
         Some("ping") => Event::Ping,
         Some("yield") => Event::Yield,
         Some("revoked") => Event::Revoked,
+        Some("denied") => Event::Denied(
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("refused")
+                .to_owned(),
+        ),
         Some("granted") => match v.get("id").and_then(Value::as_str) {
             Some(id) => Event::Granted(Grant {
                 id: id.to_owned(),

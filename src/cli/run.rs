@@ -199,6 +199,9 @@ impl Session {
                             revoked: false,
                         });
                     }
+                    Ok(Some(Event::Denied(why))) => {
+                        return Err(Fail::Msg(format!("gpuq refused the lease: {why}")))
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => return Err(Fail::Msg(
                         "gpuq closed the connection before granting the lease".into())),

@@ -1077,19 +1077,6 @@ impl Actor {
             .map(|total| total.saturating_sub(self.cards[card].limits.margin_mib))
     }
 
-    /// Whether `want` could fit on `card` with no lease held, counting the VRAM that stays
-    /// in use without leases. Unknown card size: assume it may fit.
-    fn fits_empty(&self, card: usize, want: Vram) -> bool {
-        match want {
-            Vram::WholeCard => true,
-            Vram::Mib(m) => self.usable_total(card).map_or(true, |total| {
-                let c = &self.cards[card];
-                let stays = c.baseline.or(c.floor).unwrap_or(0);
-                total.saturating_sub(stays) >= m
-            }),
-        }
-    }
-
     /// Whether `want` is larger than everything `card` could ever offer a lease.
     fn oversized(&self, card: usize, want: Vram) -> bool {
         match want {
@@ -1120,17 +1107,6 @@ impl Actor {
                         >= *n
             }
         }
-    }
-
-    /// Whether a job could fit on an empty card, or an untried offload hook could free the
-    /// VRAM that stays in use there.
-    fn fits_empty_or_offload(&self, card: usize, want: Vram, seq: u64) -> bool {
-        if self.fits_empty(card, want) {
-            return true;
-        }
-        !self.oversized(card, want)
-            && self.hook.is_some()
-            && !self.cards[card].offload_tried.contains(&seq)
     }
 
     /// The cards a model runs on: its own list from the config, else the home cards, plus the
@@ -1444,16 +1420,21 @@ impl Actor {
 
     /// Whether a lease of `vram` on `sel` could fit on the selected card(s) even when empty.
     fn check_vram(&self, sel: &CardSel, vram: Vram) -> Result<(), ArbiterError> {
+        self.vram_error(&self.resolve(sel), vram)
+    }
+
+    /// Whether `vram` could ever fit on `target`: no larger than a card's total minus its
+    /// margin. A card whose total is not known yet may fit.
+    fn vram_error(&self, target: &Target, vram: Vram) -> Result<(), ArbiterError> {
         let Vram::Mib(m) = vram else {
             return Ok(());
         };
-        let target = self.resolve(sel);
         let fail = |card: String, usable: Mib| ArbiterError::VramTooLarge {
             requested: m,
             usable,
             card,
         };
-        match &target {
+        match target {
             Target::Card(c) => match self.usable_total(*c) {
                 Some(usable) if m > usable => Err(fail(self.cards[*c].name.clone(), usable)),
                 _ => Ok(()),
@@ -1485,7 +1466,7 @@ impl Actor {
                         }
                     }
                 }
-                if ok >= need || ok + unknown >= need {
+                if ok + unknown >= need {
                     return Ok(());
                 }
                 let card = match target {
@@ -2136,6 +2117,7 @@ impl Actor {
         self.deadline = None;
         for _ in 0..MAX_PASSES {
             let readings = self.preread().await;
+            self.drop_impossible();
             let llm_was_home = self.llm_phase() == Some(Phase::Llm);
             let mut again = false;
             // Job cards first, so an `Any` job that fits somewhere is placed before the LLM
@@ -2520,12 +2502,14 @@ impl Actor {
     }
 
     /// Whether waiter `idx` could fit on an empty card after the LLM is unloaded from `llm`.
+    /// Only the card's size counts: what other processes used after the last unload may have
+    /// gone since, and guessing from it could keep the LLM loaded forever.
     fn could_fit_on_empty(&self, idx: usize, llm: &[usize]) -> bool {
         let w = &self.waiters[idx];
         let Some(vram) = w.vram() else {
             return true;
         };
-        let fits = |c: usize| self.fits_empty_or_offload(c, vram, w.seq);
+        let fits = |c: usize| !self.oversized(c, vram);
         match &w.target {
             Target::Card(c) => fits(*c),
             Target::Set(s) => s.iter().all(|&c| fits(c)),
@@ -2542,15 +2526,38 @@ impl Actor {
 
     /// Why waiter `idx` cannot fit on an empty `card`.
     fn why_not_fit_empty(&self, idx: usize, card: usize) -> String {
-        match self.waiters[idx].vram() {
-            Some(Vram::Mib(m)) => {
-                let c = &self.cards[card];
-                let total = c.total.unwrap_or(0).saturating_sub(c.limits.margin_mib);
-                let stays = c.baseline.or(c.floor).unwrap_or(0);
-                let usable = total.saturating_sub(stays);
-                format!("needs {m} MiB, only {usable} MiB usable on an empty card")
+        match (self.waiters[idx].vram(), self.usable_total(card)) {
+            (Some(Vram::Mib(m)), Some(usable)) => {
+                format!("needs {m} MiB, only {usable} MiB usable on this card")
             }
-            _ => "cannot fit on an empty card".to_owned(),
+            _ => "cannot fit on this card".to_owned(),
+        }
+    }
+
+    /// Refuse the queued jobs that can never fit, now that a card's size is known: they
+    /// passed the check at request time only because it was not.
+    fn drop_impossible(&mut self) {
+        let mut i = 0;
+        while i < self.waiters.len() {
+            let w = &self.waiters[i];
+            let err = match w.vram() {
+                Some(vram) => self.vram_error(&w.target, vram).err(),
+                None => None,
+            };
+            let Some(err) = err else {
+                i += 1;
+                continue;
+            };
+            let w = self.waiters.remove(i);
+            self.warn(format!("refuse queued {}/{}: {err}", w.class, w.name));
+            if let Some(resume) = w.resume_id() {
+                let resume = resume.to_owned();
+                self.release_resume(&resume);
+                self.save_resumes();
+            }
+            if let Want::Job { reply, .. } = w.want {
+                let _ = reply.send(Err(err));
+            }
         }
     }
 
