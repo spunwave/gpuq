@@ -8,7 +8,7 @@
 %global _lto_cflags %{nil}
 
 Name:           gpuq
-Version:        0.4.1
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        GPU scheduler for Linux
 # gpuq is GPL-3.0-or-later; the rest covers the vendored crates linked into the binary.
@@ -117,6 +117,11 @@ cargo test --offline --locked %{?_smp_mflags}
 %{_datadir}/fish/vendor_completions.d/%{name}.fish
 
 %changelog
+* Fri Dec 18 2026 spunwave <contact@spunwave.com> - 0.5.0-1
+- The control API needs a token for changes; [api] token_file shares it by group
+- Lease resume needs the resume token of the grant
+- VRAM requests no card can hold are refused; class rules, holds, gpuq release/why/procs
+
 * Tue Nov 10 2026 spunwave <contact@spunwave.com> - 0.4.1-1
 - Unload models through the server's own API (Stable Diffusion web UIs, LM Studio,
   text-generation-webui)

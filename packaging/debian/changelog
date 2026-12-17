@@ -1,3 +1,10 @@
+gpuq (0.5.0-1~noble1) noble; urgency=medium
+
+  * New upstream release: API authentication with a shareable token file, lease resume
+    tokens, refusal of VRAM requests no card can hold, class rules and holds.
+
+ -- spunwave <contact@spunwave.com>  Fri, 18 Dec 2026 12:00:00 +0100
+
 gpuq (0.4.1-1~noble1) noble; urgency=medium
 
   * New upstream release: model unload through the server's own API, new examples.
