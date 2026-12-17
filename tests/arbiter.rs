@@ -235,6 +235,39 @@ async fn unload_failure_backs_off() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unload_timeout_stays_in_llm_and_backs_off() {
+    let rig = Rig::start(|_| {}).await;
+    rig.card.set_unload_keeps_loaded(true);
+    let acq = rig.spawn_acquire("batch", Vram::Mib(1000), false, "x");
+    sleep(secs(6.0)).await; // idle delay + 5 s settle timeout + slack
+    let st = rig.status().await;
+    assert!(!acq.is_finished()); // no lease over the still-loaded model
+    assert_eq!(st.state, Phase::Llm);
+    assert!(rig.card.is_loaded("big"));
+    assert_eq!(rig.card.count("unload"), 1);
+    let fails: Vec<_> = st
+        .history
+        .iter()
+        .filter(|h| h.msg.contains("unload failed"))
+        .collect();
+    assert_eq!(fails.len(), 1);
+    assert!(fails[0].msg.contains("still loaded"), "{}", fails[0].msg);
+    sleep(secs(1.0)).await;
+    let why = &rig.status().await.queue[0].why;
+    assert!(
+        why.contains("unload failed") && why.contains("retrying"),
+        "{why}"
+    );
+    sleep(secs(9.0)).await; // still inside the 15 s back-off
+    assert_eq!(rig.card.count("unload"), 1);
+    assert!(!acq.is_finished());
+    sleep(secs(5.5)).await; // past the back-off: retries, still refuses
+    assert_eq!(rig.card.count("unload"), 2);
+    assert!(!acq.is_finished());
+    acq.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn reload_waits_for_vram_left_behind_by_a_job() {
     let rig = Rig::start(|_| {}).await;
     rig.chat("big").await;

@@ -239,7 +239,7 @@ async fn timed_read(probe: Arc<dyn VramProbe>) -> Result<VramReading, String> {
 async fn unload(env: Env) -> Unloaded {
     let started = Instant::now();
     let mut saved = Vec::new();
-    let steps = unload_steps(&env, started, &mut saved).await;
+    let steps = unload_steps(&env, &mut saved).await;
     let result = match steps {
         Ok(()) => {
             sleep(env.t.driver_settle).await; // let the driver hand the memory back
@@ -254,11 +254,7 @@ async fn unload(env: Env) -> Unloaded {
     }
 }
 
-async fn unload_steps(
-    env: &Env,
-    started: Instant,
-    saved: &mut Vec<String>,
-) -> Result<(), BackendError> {
+async fn unload_steps(env: &Env, saved: &mut Vec<String>) -> Result<(), BackendError> {
     let models = env.backend.loaded_gpu_models().await?;
     if env.backend.capabilities().slots {
         for model in models {
@@ -268,11 +264,22 @@ async fn unload_steps(
         }
     }
     env.backend.unload_all().await?;
-    let deadline = started + env.t.settle_timeout;
-    while Instant::now() < deadline && !env.backend.loaded_gpu_models().await?.is_empty() {
+    // Counted from the unload itself: saving slots first can take a while.
+    let deadline = Instant::now() + env.t.settle_timeout;
+    loop {
+        let remaining = env.backend.loaded_gpu_models().await?;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(BackendError::Failed(format!(
+                "models still loaded after {:.1}s: {}",
+                env.t.settle_timeout.as_secs_f64(),
+                remaining.join(", ")
+            )));
+        }
         sleep(Duration::from_secs(1)).await;
     }
-    Ok(())
 }
 
 /// Don't reload a card-filling model while a finished job still holds VRAM: it would spill
@@ -657,6 +664,8 @@ struct Actor {
     inflight: usize,
     last_llm: Instant,
     last_llm_class: String,
+    /// Why the last unload failed; cleared by the next one that succeeds.
+    unload_error: Option<String>,
     saved: HashSet<String>,
     /// Recent admissions (id, class, model), to undo one whose client vanished.
     recent_admits: VecDeque<(u64, String, String)>,
@@ -775,6 +784,7 @@ impl Actor {
             inflight: 0,
             last_llm: now,
             last_llm_class: "llm".into(),
+            unload_error: None,
             saved: HashSet::new(),
             recent_admits: VecDeque::new(),
             llm_use: HashMap::new(),
@@ -1623,12 +1633,14 @@ impl Actor {
         match u.result {
             Err(e) => {
                 self.event(format!("unload failed ({e}); staying in llm state"));
+                self.unload_error = Some(e);
                 let retry = Some(Instant::now() + UNLOAD_BACKOFF);
                 for c in group {
                     self.enter_llm_state(c, retry);
                 }
             }
             Ok(used) => {
+                self.unload_error = None;
                 let mut levels = Vec::new();
                 for (k, &c) in group.iter().enumerate() {
                     let u = used.get(k).copied().flatten();
@@ -1920,6 +1932,12 @@ impl Actor {
         } = self.cards[l].state
         {
             if now < at {
+                let why = self.unload_error.as_deref().unwrap_or("unknown error");
+                let text = format!(
+                    "unload failed ({why}); retrying in {:.0}s",
+                    at.saturating_duration_since(now).as_secs_f64().ceil()
+                );
+                self.note(idx, l, text);
                 self.want(at); // backend trouble: retry calmly
                 return false;
             }

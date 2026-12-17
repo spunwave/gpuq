@@ -36,6 +36,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A revoked lease also reads as a yield request, so services managed by gpuq stop when
   evicted or released.
 
+### Fixed
+
+- An unload whose backend still reports models loaded after `settle_timeout` now fails and
+  backs off instead of granting the card over the loaded model; waiting jobs say why. The
+  timeout counts from the unload itself, not from before the slot saves.
+
 ## [0.4.1] - 2026-11-10
 
 ### Added
