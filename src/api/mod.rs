@@ -42,7 +42,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 use crate::arbiter::{ArbiterError, CardSel, ClassVram, Classes, Handle, LeaseRequest, Vram};
 
@@ -98,6 +98,9 @@ pub type Reloader = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
 
 /// Version of the `/status` JSON layout; bumped only when a field changes meaning or goes.
 pub const STATUS_SCHEMA: u32 = 1;
+
+/// Longest `/status` waits for the arbiter and its extras before it answers with what it has.
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Api {
     pub fn new(arbiter: Handle, extra_status: Arc<dyn StatusExtra>) -> Self {
@@ -231,12 +234,24 @@ impl Api {
     }
 
     async fn status(&self) -> Response<RespBody> {
-        let st = match self.arbiter.status().await {
-            Ok(st) => st,
-            Err(e) => {
+        let arbiter = timeout(STATUS_TIMEOUT, self.arbiter.status());
+        let extra = timeout(STATUS_TIMEOUT, self.extra.extra());
+        let (arbiter, extra) = tokio::join!(arbiter, extra);
+        let st = match arbiter {
+            Ok(Ok(st)) => st,
+            Ok(Err(e)) => {
                 return json_resp(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": e.to_string()}),
+                )
+            }
+            Err(_) => {
+                return json_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": format!(
+                        "arbiter did not answer within {}s",
+                        STATUS_TIMEOUT.as_secs()
+                    )}),
                 )
             }
         };
@@ -249,10 +264,20 @@ impl Api {
                 )
             }
         };
-        if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), self.extra.extra().await) {
-            obj.extend(extra);
-        }
         if let Some(obj) = v.as_object_mut() {
+            match extra {
+                Ok(Value::Object(ext)) => obj.extend(ext),
+                Ok(_) => {}
+                Err(_) => {
+                    obj.insert(
+                        "error".into(),
+                        json!(format!(
+                            "status extras did not answer within {}s",
+                            STATUS_TIMEOUT.as_secs()
+                        )),
+                    );
+                }
+            }
             obj.insert("schema".into(), json!(STATUS_SCHEMA));
             obj.insert("holds".into(), self.holds.status_json());
             obj.insert("version".into(), json!(env!("GPUQ_VERSION")));

@@ -34,6 +34,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- VRAM probes run as background effects with a cached last reading; a slow or failed probe
+  no longer blocks lease grants or `/status`, and stale readings are marked in status.
+- `/status` answers within 2 s with partial backend data and an error field when a backend
+  call hangs; `gpuq top` fetches status in the background so its UI stays responsive.
 - The idle wait before a job takes the LLM's card comes from the class's
   `wait_for_llm_idle`; `idle_wait_classes` is kept as shorthand for `"idle"`.
 - A revoked lease also reads as a yield request, so services managed by gpuq stop when

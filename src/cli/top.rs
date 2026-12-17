@@ -24,8 +24,10 @@ use super::status::{
     age, arr, clock, explain, hold_line, immich_line, model_line, n, procs_text, s,
 };
 
-/// How long one request may take before the screen says gpuq does not answer.
-const TIMEOUT: Duration = Duration::from_secs(3);
+/// How long one request may take before the screen says gpuq does not answer. `/status`
+/// answers with a partial result within [`crate::api::STATUS_TIMEOUT`]; allow a second for the
+/// network round trip.
+const TIMEOUT: Duration = crate::api::STATUS_TIMEOUT.saturating_add(Duration::from_secs(1));
 /// The owner of holds taken from `gpuq top` when none is typed.
 const HOLD_OWNER: &str = "gpuq-top";
 /// What the hold prompt starts with.
@@ -67,36 +69,89 @@ pub fn top(addr: &str, interval: f64) -> ExitCode {
     }
 }
 
+enum KeyResult {
+    Keep,
+    Refresh,
+    Quit,
+}
+
+fn dispatch(
+    rt: &tokio::runtime::Runtime,
+    app: &mut App,
+    k: KeyEvent,
+) -> std::io::Result<KeyResult> {
+    if k.kind != KeyEventKind::Press {
+        return Ok(KeyResult::Keep);
+    }
+    Ok(match app.key(k) {
+        Step::Quit => KeyResult::Quit,
+        Step::Send(req) => {
+            let r = rt.block_on(perform(&app.addr, &req));
+            app.done(r);
+            KeyResult::Refresh
+        }
+        Step::None => KeyResult::Keep,
+    })
+}
+
 fn run_loop(
     rt: &tokio::runtime::Runtime,
     term: &mut DefaultTerminal,
     mut app: App,
     every: Duration,
 ) -> std::io::Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut next = Instant::now();
+    let mut fetching = false;
     loop {
-        if Instant::now() >= next {
-            let r = rt.block_on(get(&app.addr, "/status"));
+        if let Ok(r) = rx.try_recv() {
             app.update(r);
+            fetching = false;
             next = Instant::now() + every;
         }
+        if !fetching && Instant::now() >= next {
+            let addr = app.addr.clone();
+            let tx = tx.clone();
+            rt.spawn(async move {
+                let _ = tx.send(get(&addr, "/status").await);
+            });
+            fetching = true;
+        }
         term.draw(|f| app.draw(f))?;
+        if fetching {
+            // Drive the fetch in short slices so keys and drawing stay responsive.
+            let done = rt.block_on(async {
+                tokio::select! {
+                    r = rx.recv() => Some(r),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => None,
+                }
+            });
+            if let Some(r) = done {
+                if let Some(r) = r {
+                    app.update(r);
+                }
+                fetching = false;
+                next = Instant::now() + every;
+            }
+            if event::poll(Duration::ZERO)? {
+                if let Event::Key(k) = event::read()? {
+                    match dispatch(rt, &mut app, k)? {
+                        KeyResult::Quit => return Ok(()),
+                        KeyResult::Refresh => next = Instant::now(),
+                        KeyResult::Keep => {}
+                    }
+                }
+            }
+            continue;
+        }
         if !event::poll(next.saturating_duration_since(Instant::now()))? {
             continue;
         }
         if let Event::Key(k) = event::read()? {
-            if k.kind != KeyEventKind::Press {
-                continue;
-            }
-            match app.key(k) {
-                Step::Quit => return Ok(()),
-                Step::Send(req) => {
-                    let r = rt.block_on(perform(&app.addr, &req));
-                    app.done(r);
-                    // Show the effect at once.
-                    next = Instant::now();
-                }
-                Step::None => {}
+            match dispatch(rt, &mut app, k)? {
+                KeyResult::Quit => return Ok(()),
+                KeyResult::Refresh => next = Instant::now(),
+                KeyResult::Keep => {}
             }
         }
     }
@@ -553,6 +608,9 @@ impl App {
         if let Some(e) = &self.err {
             second.push(Span::from(format!("{e}   ")).red());
         }
+        if let Some(e) = st.get("error").and_then(Value::as_str) {
+            second.push(Span::from(e.to_owned()).red());
+        }
         if let Some(Value::String(e)) = st.get("backend") {
             second.push(Span::from(format!("backend: {e}")).red());
         } else if let Some(b) = st.get("backend") {
@@ -934,12 +992,19 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value, colors: &HashMap<&str, Colo
             r if r >= 0.7 => Color::Yellow,
             _ => Color::Green,
         };
-        let tail = vec![
+        let mut tail = vec![
             Span::from(format!("  {used} / {total} MiB  ")),
             Span::from(format!("{:.0}%", ratio * 100.0)).fg(color),
             Span::from(format!("   leased {leased} MiB")).dark_gray(),
-            about,
         ];
+        if c.get("vram_stale").and_then(Value::as_bool) == Some(true) {
+            let text = match c.get("vram_age_s").and_then(Value::as_u64) {
+                Some(age) => format!("   VRAM stale {}s", age),
+                None => "   VRAM stale".to_owned(),
+            };
+            tail.push(Span::from(text).yellow());
+        }
+        tail.push(about);
         let fixed = head.width() + Line::from(tail.clone()).width();
         let bar_w = usize::from(row.width).saturating_sub(fixed).min(40);
         let mut line = vec![head];

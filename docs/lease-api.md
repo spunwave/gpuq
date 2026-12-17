@@ -67,7 +67,7 @@ Apart from `revoked`, there is no terminal event. The stream just stays open.
 
 | Route | Answer |
 |---|---|
-| `GET /status` | JSON: arbiter state, leases, queue, `cards` (one entry per card: `name`, `device`, `state`, `llm`, `vram`), `llm_cards` (the cards the LLM holds now) and `backend` (`kind`, `models` with `state`). The top-level `state`, `device` and `vram` are the primary card's. Each lease has `card` (names joined with commas) and `cards`; each queue entry has a `card`: a name, a comma list, `any`, or `any N` for N cards. |
+| `GET /status` | JSON: arbiter state, leases, queue, `cards` (one entry per card: `name`, `device`, `state`, `llm`, `vram`, `vram_error`, `vram_age_s`, `vram_stale`), `llm_cards` (the cards the LLM holds now) and `backend` (`kind`, `models` with `state`, or `error`). Answers within 2 s from cached readings; if a backend part times out, the status stays partial with `error`. The top-level `state`, `device`, `vram`, `vram_error`, `vram_age_s` and `vram_stale` are the primary card's. Each lease has `card` (names joined with commas) and `cards`; each queue entry has a `card`: a name, a comma list, `any`, or `any N` for N cards. |
 | `GET /healthz` | `ok` |
 | `POST /release` | `{"id": "<lease id or name>"}`: end that lease (its client gets `revoked`), or drop a queued job by name. `{"ok": true, "message": ...}`, or 404 with `error`. `{"owner": NAME}`: end NAME's hold (or its lease); nothing held is also `ok`. |
 | `POST /hold` | A lease the daemon holds itself: the `/lease` fields (`class`, `name` = the owner, `vram`, card fields) and optionally `pid`. With `pid`, it lasts exactly as long as that process (watched by pidfd); without, until `POST /release {"owner"}`. Answers within about 2 s: `{"ok": true, "state": "granted"|"queued", "why", "new", "hold"}`; asking again for the same owner and class is harmless (`"new": false`). 409 when refused (`"denied": true` for a holder's `deny`). |
@@ -83,7 +83,9 @@ read it instead of parsing `gpuq status` text. Besides the fields above: leases 
 entries have `kind` (`job`/`llm`), `class`, `name`, `wait_s`, `why`, `max_wait_s` and `overdue`;
 `holds` lists the holds (`owner`, `class`, `pid`, `cmd`, `since`, `lease` once granted);
 `wait_stats` (per class: `count`, `total_s`, `max_s`, `last_s`, `over_max_wait`) is present only
-with `[api] wait_stats = true`.
+with `[api] wait_stats = true`. A cached VRAM reading is kept while a probe is slow or fails;
+`vram_stale` marks it stale (the last probe failed or the reading is older than 5 s), and
+`vram_error` carries the last probe error.
 
 Unknown path: 404. Wrong method: 405. Arbiter stopped: 503.
 

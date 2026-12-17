@@ -636,8 +636,14 @@ pub struct CardStatus {
     pub llm: bool,
     pub baseline_mib: Option<Mib>,
     pub floor_mib: Option<Mib>,
+    /// Last good reading, kept while a probe is slow or failing.
     pub vram: Option<VramReading>,
+    /// Last probe error, if any.
     pub vram_error: Option<String>,
+    /// Age of `vram`, in seconds.
+    pub vram_age_s: Option<u64>,
+    /// True when `vram` is cached: the last probe failed or the reading is old.
+    pub vram_stale: bool,
 }
 
 /// Top-level fields describe the primary (first) card, so single-card clients keep working;
@@ -653,9 +659,14 @@ pub struct Status {
     pub baseline_mib: Option<Mib>,
     /// VRAM in use right after the last unload.
     pub floor_mib: Option<Mib>,
-    /// None when the probe failed; see `vram_error`.
+    /// Last good reading; None before the first good reading. See `vram_error` and
+    /// `vram_stale`.
     pub vram: Option<VramReading>,
     pub vram_error: Option<String>,
+    /// Age of the primary card's `vram`, in seconds.
+    pub vram_age_s: Option<u64>,
+    /// Whether the primary card's `vram` is stale.
+    pub vram_stale: bool,
     pub leases: Vec<LeaseStatus>,
     /// Waiters in the order they will be served.
     pub queue: Vec<QueueStatus>,

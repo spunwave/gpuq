@@ -6,10 +6,19 @@
 
 mod support_api;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+use gpuq::api::{Api, StatusExtra};
+use gpuq::arbiter;
+use gpuq::probe::{ProbeError, VramProbe, VramReading};
 use serde_json::{json, Value};
 use support_api::*;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
 
 const PING: Duration = Duration::from_millis(150);
 
@@ -511,6 +520,189 @@ async fn status_json_has_schema_and_version() {
         .unwrap()
         .starts_with(env!("CARGO_PKG_VERSION")));
     assert!(v.get("wait_stats").is_none(), "wait stats are opt-in");
+}
+
+/// A probe that can be switched to a slow failure, to model a hung nvidia-smi/custom probe.
+struct SlowProbe {
+    inner: FakeProbe,
+    delay_ms: Arc<AtomicU64>,
+    fail: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl VramProbe for SlowProbe {
+    fn device(&self) -> String {
+        self.inner.device()
+    }
+
+    async fn read(&self) -> Result<VramReading, ProbeError> {
+        let delay = self.delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            sleep(Duration::from_millis(delay)).await;
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(ProbeError::NotFound("slow probe failed".into()));
+        }
+        self.inner.read().await
+    }
+}
+
+#[tokio::test]
+async fn slow_probe_keeps_grants_and_status_answering_from_cache() {
+    let card = FakeCard::default();
+    let backend = Arc::new(FakeBackend::new(card.clone()));
+    let delay_ms = Arc::new(AtomicU64::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let probe = Arc::new(SlowProbe {
+        inner: FakeProbe::new(card.clone()),
+        delay_ms: delay_ms.clone(),
+        fail: fail.clone(),
+    });
+    let mut settings = base_settings();
+    settings.tuning.resume_grace = Duration::from_secs(60);
+    settings.tuning.driver_settle = Duration::from_millis(20);
+    let handle = arbiter::spawn(settings, backend.clone(), probe, None);
+    let rig = Rig {
+        handle,
+        card: card.clone(),
+        backend,
+    };
+    let api = TestApi::start_on(rig, PING).await;
+
+    // Let the fast initial probe populate the cache, then make the next probe sleep past
+    // the settle window and fail.
+    let end = Instant::now() + Duration::from_secs(2);
+    let mut st = Value::Null;
+    while st["vram"].is_null() {
+        let (code, text) = api.get("/status").await;
+        assert_eq!(code, 200);
+        st = serde_json::from_str(&text).unwrap();
+        assert!(Instant::now() < end, "no cached VRAM reading: {st}");
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(st["state"], "jobs", "{st}");
+    assert_eq!(st["vram_stale"], false, "{st}");
+
+    // 600 ms is far past driver_settle; a scheduling pass or /status must not wait for it.
+    fail.store(true, Ordering::SeqCst);
+    delay_ms.store(600, Ordering::SeqCst);
+    api.rig.handle.wake();
+
+    let t = Instant::now();
+    let mut ev = timeout(
+        Duration::from_millis(400),
+        api.lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "cached"})),
+    )
+    .await
+    .expect("lease request blocked on the probe");
+    timeout(Duration::from_millis(400), ev.until("granted"))
+        .await
+        .expect("grant blocked on the probe");
+    assert!(
+        t.elapsed() < Duration::from_millis(300),
+        "grant waited for the probe: {:?}",
+        t.elapsed()
+    );
+
+    let t = Instant::now();
+    let (code, text) = timeout(Duration::from_millis(400), api.get("/status"))
+        .await
+        .expect("/status blocked on the probe");
+    assert_eq!(code, 200);
+    assert!(
+        t.elapsed() < Duration::from_millis(300),
+        "/status waited for the probe: {:?}",
+        t.elapsed()
+    );
+    let st: Value = serde_json::from_str(&text).unwrap();
+    assert!(st["vram"].is_object(), "cached reading kept: {st}");
+    assert_eq!(st["schema"], 1);
+    assert!(st["version"].is_string());
+
+    // Once the slow probe fails, the cache is still served and marked stale.
+    sleep(Duration::from_millis(650)).await;
+    let (code, text) = timeout(Duration::from_millis(400), api.get("/status"))
+        .await
+        .expect("/status blocked after probe failure");
+    assert_eq!(code, 200);
+    let st: Value = serde_json::from_str(&text).unwrap();
+    assert!(st["vram"].is_object(), "cached reading kept: {st}");
+    assert!(st["vram_error"].is_string(), "probe error recorded: {st}");
+    assert_eq!(st["vram_stale"], true, "stale reading not marked: {st}");
+    assert_eq!(st["cards"][0]["vram_stale"], true, "{st}");
+
+    let t = Instant::now();
+    let mut ev2 = timeout(
+        Duration::from_millis(400),
+        api.lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "cached2"})),
+    )
+    .await
+    .expect("second lease blocked on the probe");
+    timeout(Duration::from_millis(400), ev2.until("granted"))
+        .await
+        .expect("second grant blocked on the probe");
+    assert!(
+        t.elapsed() < Duration::from_millis(300),
+        "second grant waited for the probe: {:?}",
+        t.elapsed()
+    );
+    ev.close();
+    ev2.close();
+}
+
+/// An extra whose backend answer never arrives.
+struct HangingExtra;
+
+#[async_trait]
+impl StatusExtra for HangingExtra {
+    async fn extra(&self) -> Value {
+        sleep(Duration::from_secs(60)).await;
+        json!({"backend": {"kind": "never"}})
+    }
+}
+
+#[tokio::test]
+async fn status_answers_partial_with_error_when_extra_hangs() {
+    let rig = Rig::start(|_| {}).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api = Api::new(rig.handle.clone(), Arc::new(HangingExtra));
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        api.serve(listener, async {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+
+    let t = Instant::now();
+    let text = timeout(
+        Duration::from_millis(2500),
+        reqwest::get(format!("http://{addr}/status")),
+    )
+    .await
+    .expect("status did not honor its deadline")
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(2) + Duration::from_millis(400),
+        "status took {:?}",
+        t.elapsed()
+    );
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["schema"], 1);
+    assert!(v["version"].is_string());
+    assert!(v["leases"].is_array(), "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("status extras")),
+        "partial status error missing: {v}"
+    );
+    let _ = stop_tx.send(());
+    let _ = task.await;
 }
 
 #[tokio::test]

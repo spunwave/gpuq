@@ -60,6 +60,8 @@ const RECENT_ADMITS: usize = 64;
 const MIN_POLL: Duration = Duration::from_millis(50);
 /// A probe read that takes longer counts as failed, for that card only.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A cached reading older than this is reported as stale.
+const PROBE_STALE_AFTER: Duration = PROBE_TIMEOUT;
 
 /// Who owns the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -158,10 +160,23 @@ enum Done {
     Offloaded(Option<Mib>),
 }
 
-/// Waits for the first effect of any card to finish; never resolves when none is running.
-async fn fx_wait(cards: &mut [CardState]) -> (usize, Done) {
+/// Background work that finished: one card's phase effect or probe read.
+enum Finished {
+    Phase(usize, Done),
+    Probe(usize, Result<VramReading, String>),
+}
+
+/// Waits for the first effect or probe read of any card to finish; never resolves when none
+/// is running. Both are ordinary futures polled by the main loop, so they are cancelled when
+/// the actor stops and never block messages or scheduling.
+async fn wait_work(cards: &mut [CardState]) -> Finished {
     std::future::poll_fn(|cx| {
         for (i, c) in cards.iter_mut().enumerate() {
+            if let Some(fx) = &mut c.probe_fx {
+                if let Poll::Ready(result) = fx.as_mut().poll(cx) {
+                    return Poll::Ready(Finished::Probe(i, result));
+                }
+            }
             let polled = match &mut c.state {
                 State::Unloading { fx: Some(fx) } => fx.as_mut().poll(cx).map(Done::Unloaded),
                 State::Restoring { fx: Some(fx) } => fx.as_mut().poll(cx).map(Done::Reloaded),
@@ -169,7 +184,7 @@ async fn fx_wait(cards: &mut [CardState]) -> (usize, Done) {
                 _ => continue,
             };
             if let Poll::Ready(done) = polled {
-                return Poll::Ready((i, done));
+                return Poll::Ready(Finished::Phase(i, done));
             }
         }
         Poll::Pending
@@ -629,7 +644,15 @@ struct CardState {
     released_class: String,
     /// Waiters (by arrival number) the offload hook already ran for.
     offload_tried: HashSet<u64>,
+    /// Last good VRAM reading and when it was taken, kept while probes are slow or failing.
+    reading: Option<VramReading>,
+    reading_at: Option<Instant>,
+    /// Last probe error; cleared by the next good reading.
     probe_error: Option<String>,
+    /// A probe read in flight, polled by the main loop.
+    probe_fx: Option<Fx<Result<VramReading, String>>>,
+    /// An empty-card start measures baseline and floor from the first good reading.
+    measure_start: bool,
 }
 
 struct Actor {
@@ -691,15 +714,25 @@ pub(super) async fn run(
     loop {
         let now = Instant::now();
         let wake_at = actor.deadline.map_or(now + TICK, |d| d.min(now + TICK));
+        let mut refresh = true;
         tokio::select! {
+            biased;
+            work = wait_work(&mut actor.cards) => match work {
+                Finished::Phase(i, done) => actor.finish(i, done),
+                Finished::Probe(i, result) => {
+                    actor.finish_probe(i, result);
+                    // The pass sees the fresh reading; it must not immediately start the
+                    // same probe again on a card that still needs readings.
+                    refresh = false;
+                }
+            },
             msg = rx.recv() => match msg {
-                Some(msg) => actor.handle(msg).await,
+                Some(msg) => actor.handle(msg),
                 None => return,
             },
             () = sleep_until(wake_at) => {}
-            (i, done) = fx_wait(&mut actor.cards) => actor.finish(i, done),
         }
-        actor.pass().await;
+        actor.pass(refresh);
     }
 }
 
@@ -755,7 +788,11 @@ impl Actor {
                 released_at: None,
                 released_class: String::new(),
                 offload_tried: HashSet::new(),
+                reading: None,
+                reading_at: None,
                 probe_error: None,
+                probe_fx: None,
+                measure_start: false,
             })
             .collect();
         Actor {
@@ -852,33 +889,84 @@ impl Actor {
         self.deadline = Some(self.deadline.map_or(at, |d| d.min(at)));
     }
 
-    /// Read the given cards concurrently. A card whose read fails or times out gives None
-    /// and nothing else is affected. A failure is logged once per distinct error and means
-    /// "cannot decide now": the next tick tries again.
-    async fn read_cards(&mut self, which: &[usize]) -> Vec<Option<VramReading>> {
-        let reads = which.iter().map(|&i| {
-            let probe = self.cards[i].probe.clone();
-            async move { (i, timed_read(probe).await) }
-        });
-        let results = join_all(reads).await;
-        let mut out = vec![None; self.cards.len()];
-        for (i, result) in results {
-            match result {
-                Ok(r) => {
-                    self.cards[i].probe_error = None;
-                    self.cards[i].total = Some(r.total_mib);
-                    out[i] = Some(r);
-                }
-                Err(e) => {
-                    if self.cards[i].probe_error.as_deref() != Some(e.as_str()) {
-                        let on = self.on(i);
-                        self.event(format!("cannot read VRAM{on} ({e}); will retry"));
-                    }
-                    self.cards[i].probe_error = Some(e);
+    /// Start a probe read for `card` unless one is already in flight. The future is polled by
+    /// the main loop, so it is cancelled if the actor stops and never holds up a message.
+    fn start_probe(&mut self, card: usize) {
+        if self.cards[card].probe_fx.is_some() {
+            return;
+        }
+        let probe = self.cards[card].probe.clone();
+        self.cards[card].probe_fx = Some(Box::pin(timed_read(probe)));
+    }
+
+    /// Start probe reads for any of `cards` that are not already being read.
+    fn start_probes(&mut self, cards: &[usize]) {
+        for &card in cards {
+            self.start_probe(card);
+        }
+    }
+
+    /// Poll just-started probes once with the actor's task waker, caching results that are
+    /// already ready. A slow probe stays pending for the main loop and does not delay startup.
+    async fn poll_initial_probes(&mut self, cards: &[usize]) {
+        let mut done = Vec::new();
+        std::future::poll_fn(|cx| {
+            done.clear();
+            for &card in cards {
+                let ready = match self.cards[card].probe_fx.as_mut() {
+                    Some(fx) => match fx.as_mut().poll(cx) {
+                        Poll::Ready(result) => Some(result),
+                        Poll::Pending => None,
+                    },
+                    None => continue,
+                };
+                if let Some(result) = ready {
+                    done.push((card, result));
                 }
             }
+            Poll::Ready(())
+        })
+        .await;
+        for (card, result) in done {
+            self.finish_probe(card, result);
         }
-        out
+    }
+
+    /// Apply a finished probe read to the cache. A failure keeps the last good reading and
+    /// is logged once per distinct error; the next tick retries.
+    fn finish_probe(&mut self, card: usize, result: Result<VramReading, String>) {
+        self.cards[card].probe_fx = None;
+        match result {
+            Ok(r) => {
+                let c = &mut self.cards[card];
+                c.reading = Some(r);
+                c.reading_at = Some(Instant::now());
+                c.total = Some(r.total_mib);
+                c.probe_error = None;
+                if c.measure_start {
+                    c.measure_start = false;
+                    c.baseline = Some(r.used_mib);
+                    c.floor = Some(r.used_mib);
+                }
+            }
+            Err(e) => {
+                if self.cards[card].probe_error.as_deref() != Some(e.as_str()) {
+                    let on = self.on(card);
+                    self.event(format!("cannot read VRAM{on} ({e}); will retry"));
+                }
+                self.cards[card].probe_error = Some(e);
+            }
+        }
+    }
+
+    /// Keep the cached reading's used amount current after a measurement effect succeeded.
+    fn note_measured(&mut self, card: usize, used: Mib) {
+        let c = &mut self.cards[card];
+        if let Some(r) = c.reading.as_mut() {
+            r.used_mib = used;
+            c.reading_at = Some(Instant::now());
+            c.probe_error = None;
+        }
     }
 
     // -------------------------------------------------------------- cards and leases
@@ -1006,10 +1094,12 @@ impl Actor {
         self.backend.place(&p);
     }
 
-    /// Decide where to begin from what the backend has loaded.
+    /// Decide where to begin from what the backend has loaded. Probes start in the background;
+    /// one that answers at once is cached here, a slow one does not delay startup.
     async fn start(&mut self) {
         let all: Vec<usize> = (0..self.cards.len()).collect();
-        let readings = self.read_cards(&all).await;
+        self.start_probes(&all);
+        self.poll_initial_probes(&all).await;
         match self.backend.loaded_gpu_models().await {
             Err(e) => {
                 // Backend down: assume it owns its cards, it loads on demand.
@@ -1042,11 +1132,13 @@ impl Actor {
                 // clients time to re-adopt their leases before reloading the LLM on top.
                 let grace = self.t.resume_grace;
                 for c in self.home.clone() {
+                    let reading = self.cards[c].reading;
                     let card = &mut self.cards[c];
                     card.grace_until = Instant::now() + grace;
                     card.state = State::Jobs { offload: None };
-                    card.baseline = readings[c].map(|r| r.used_mib);
+                    card.baseline = reading.map(|r| r.used_mib);
                     card.floor = card.baseline;
+                    card.measure_start = card.baseline.is_none();
                 }
                 self.event(format!(
                     "start: nothing loaded, LLM reload waits {}s for leases to resume",
@@ -1058,7 +1150,7 @@ impl Actor {
 
     // -------------------------------------------------------------- messages
 
-    async fn handle(&mut self, msg: Msg) {
+    fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::EnterLlm {
                 id,
@@ -1087,8 +1179,9 @@ impl Actor {
                 self.event("config reloaded: classes and scheduling settings");
             }
             Msg::Status(reply) => {
-                let status = self.status().await;
-                let _ = reply.send(status);
+                let all: Vec<usize> = (0..self.cards.len()).collect();
+                self.start_probes(&all);
+                let _ = reply.send(self.status());
             }
             Msg::Wake => {}
             Msg::Event(msg) => self.event(msg),
@@ -1570,18 +1663,28 @@ impl Actor {
         self.top_for(i).is_some_and(|k| !self.waiters[k].is_llm())
     }
 
-    /// Readings of every card that needs one, taken concurrently.
-    async fn preread(&mut self) -> Vec<Option<VramReading>> {
-        let which: Vec<usize> = (0..self.cards.len())
-            .filter(|&i| self.needs_read(i))
-            .collect();
-        self.read_cards(&which).await
+    /// Start background probe reads for every card that needs a reading, unless one is
+    /// already in flight, and return the cached readings the scheduler should use now.
+    fn preread(&mut self) -> Vec<Option<VramReading>> {
+        for i in 0..self.cards.len() {
+            if self.needs_read(i) {
+                self.start_probe(i);
+            }
+        }
+        self.cards.iter().map(|c| c.reading).collect()
     }
 
-    async fn pass(&mut self) {
+    /// One bounded scheduling pass. `refresh` requests background probes for the cards that
+    /// need readings; a pass triggered by a probe result sets it false so a fast probe cannot
+    /// spin the loop. The scheduler always decides from the cached readings.
+    fn pass(&mut self, refresh: bool) {
         self.deadline = None;
         for _ in 0..MAX_PASSES {
-            let readings = self.preread().await;
+            let readings = if refresh {
+                self.preread()
+            } else {
+                self.cards.iter().map(|c| c.reading).collect()
+            };
             let llm_was_home = self.llm_phase() == Some(Phase::Llm);
             let mut again = false;
             // Job cards first, so an `Any` job that fits somewhere is placed before the LLM
@@ -1607,8 +1710,9 @@ impl Actor {
             Done::Unloaded(u) => self.finish_unload(u),
             Done::Reloaded(r) => self.finish_reload(r),
             Done::Offloaded(measured) => {
-                if measured.is_some() {
-                    self.cards[card].baseline = measured;
+                if let Some(used) = measured {
+                    self.cards[card].baseline = Some(used);
+                    self.note_measured(card, used);
                 }
                 self.cards[card].state = State::Jobs { offload: None };
             }
@@ -1636,6 +1740,13 @@ impl Actor {
                     card.baseline = u;
                     card.floor = u;
                     card.state = State::Jobs { offload: None };
+                    if let Some(used) = u {
+                        if let Some(r) = card.reading.as_mut() {
+                            r.used_mib = used;
+                            card.reading_at = Some(Instant::now());
+                            card.probe_error = None;
+                        }
+                    }
                     levels.push(u.map_or_else(|| "?".to_owned(), |m| m.to_string()));
                 }
                 let secs = u.elapsed.as_secs_f64();
@@ -2515,8 +2626,11 @@ impl Actor {
 
     // -------------------------------------------------------------- reporting
 
-    async fn status(&mut self) -> Status {
-        let reads = join_all(self.cards.iter().map(|c| timed_read(c.probe.clone()))).await;
+    /// Build status from the cached readings right away; a probe still in flight cannot hold
+    /// up the answer. Readings kept across a failure or older than the freshness window are
+    /// marked stale.
+    fn status(&self) -> Status {
+        let now = Instant::now();
         let mut queue: Vec<&Waiter> = self.waiters.iter().collect();
         queue.sort_by_key(|w| w.key());
         let llm_set = self.llm_set();
@@ -2528,13 +2642,11 @@ impl Actor {
         let cards: Vec<CardStatus> = self
             .cards
             .iter()
-            .zip(reads)
             .enumerate()
-            .map(|(i, (c, read))| {
-                let (vram, vram_error) = match read {
-                    Ok(r) => (Some(r), None),
-                    Err(e) => (None, Some(e)),
-                };
+            .map(|(i, c)| {
+                let age = c.reading_at.map(|at| now.saturating_duration_since(at));
+                let vram_stale = c.reading.is_some()
+                    && (c.probe_error.is_some() || age.is_some_and(|d| d >= PROBE_STALE_AFTER));
                 CardStatus {
                     name: c.name.clone(),
                     device: c.probe.device(),
@@ -2542,8 +2654,10 @@ impl Actor {
                     llm: llm_cards.contains(&i),
                     baseline_mib: c.baseline,
                     floor_mib: c.floor,
-                    vram,
-                    vram_error,
+                    vram: c.reading,
+                    vram_error: c.probe_error.clone(),
+                    vram_age_s: age.map(|d| d.as_secs()),
+                    vram_stale,
                 }
             })
             .collect();
@@ -2561,6 +2675,8 @@ impl Actor {
             floor_mib: primary.floor_mib,
             vram: primary.vram,
             vram_error: primary.vram_error,
+            vram_age_s: primary.vram_age_s,
+            vram_stale: primary.vram_stale,
             leases: self
                 .leases
                 .iter()

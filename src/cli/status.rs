@@ -235,7 +235,12 @@ fn render(st: &Value) -> String {
         };
         put(
             "vram",
-            format!("{}/{} MiB{gtt}", n(v, "used_mib"), n(v, "total_mib")),
+            format!(
+                "{}/{} MiB{gtt}{}",
+                n(v, "used_mib"),
+                n(v, "total_mib"),
+                stale_note(st)
+            ),
         );
     }
     if let (false, Some(e)) = (many, st.get("vram_error").and_then(Value::as_str)) {
@@ -380,10 +385,26 @@ pub(super) fn clock(t: u64) -> String {
     format!("{:02}:{:02}:{:02}", d / 3600, d / 60 % 60, d % 60)
 }
 
+/// `"   stale (12s)"` when a cached VRAM reading is marked stale.
+fn stale_note(v: &Value) -> String {
+    if v.get("vram_stale").and_then(Value::as_bool) != Some(true) {
+        return String::new();
+    }
+    match v.get("vram_age_s").and_then(Value::as_u64) {
+        Some(age) => format!("   stale ({age}s)"),
+        None => "   stale".to_owned(),
+    }
+}
+
 /// `gpu0  nvidia:0  jobs  1024/8192 MiB  llm` for one entry of `cards`.
 fn card_line(c: &Value) -> String {
     let vram = match c.get("vram").filter(|v| v.is_object()) {
-        Some(v) => format!("{}/{} MiB", n(v, "used_mib"), n(v, "total_mib")),
+        Some(v) => format!(
+            "{}/{} MiB{}",
+            n(v, "used_mib"),
+            n(v, "total_mib"),
+            stale_note(c)
+        ),
         None => match c.get("vram_error").and_then(Value::as_str) {
             Some(e) => format!("unreadable: {e}"),
             None => "?".to_owned(),

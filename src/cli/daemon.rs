@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use super::say;
 use crate::api::{Api, StatusExtra};
@@ -38,6 +39,9 @@ use crate::workload::service::ServiceControl;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Same, with the Immich adapter configured: its release path gets 30 s.
 const SHUTDOWN_GRACE_IMMICH: Duration = Duration::from_secs(35);
+/// Deadline for the backend part of `/status`, inside the API's own `STATUS_TIMEOUT`, so a
+/// slow or hung backend still leaves an error object rather than losing the whole answer.
+const BACKEND_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Every problem in a config error, one per line.
 fn problems(e: &ConfigError) -> Vec<String> {
@@ -284,23 +288,41 @@ fn card_pci(c: &CardSpec, probe: Option<&dyn crate::probe::VramProbe>) -> Option
 impl StatusExtra for BackendStatus {
     async fn extra(&self) -> Value {
         let kind = self.backend.kind();
-        let models = match &self.swap {
-            Some(swap) => swap.running().await.map(|running| {
-                running
-                    .into_iter()
-                    .map(|m| json!({"model": m.model, "state": m.state}))
-                    .collect::<Vec<_>>()
-            }),
-            None => self.backend.loaded_gpu_models().await.map(|names| {
-                names
-                    .into_iter()
-                    .map(|m| json!({"model": m, "state": "ready"}))
-                    .collect()
-            }),
-        };
+        let models = timeout(BACKEND_STATUS_TIMEOUT, async {
+            match &self.swap {
+                Some(swap) => swap
+                    .running()
+                    .await
+                    .map(|running| {
+                        running
+                            .into_iter()
+                            .map(|m| json!({"model": m.model, "state": m.state}))
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| e.to_string()),
+                None => self
+                    .backend
+                    .loaded_gpu_models()
+                    .await
+                    .map(|names| {
+                        names
+                            .into_iter()
+                            .map(|m| json!({"model": m, "state": "ready"}))
+                            .collect()
+                    })
+                    .map_err(|e| e.to_string()),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "backend did not answer within {}s",
+                BACKEND_STATUS_TIMEOUT.as_secs_f32()
+            ))
+        });
         let mut extra = match models {
             Ok(models) => json!({"backend": {"kind": kind, "models": models}}),
-            Err(e) => json!({"backend": {"kind": kind, "error": e.to_string()}}),
+            Err(e) => json!({"backend": {"kind": kind, "error": e}}),
         };
         if let (Some(view), Some(obj)) = (&self.immich, extra.as_object_mut()) {
             obj.insert("immich".into(), view.json());
