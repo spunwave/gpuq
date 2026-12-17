@@ -692,3 +692,51 @@ async fn margin_is_kept_free_on_top_of_declared_vram() {
         st.queue
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn oversized_waiter_is_refused_without_unloading_the_llm() {
+    let rig = Rig::start(|_| {}).await;
+    rig.chat("big").await;
+    let unloads = rig.card.count("unload");
+    // Past the request-time check (straight to the arbiter): refused once a pass sees it.
+    let huge = rig.spawn_acquire("realtime", Vram::Mib(TOTAL_MIB * 2), false, "huge");
+    let err = timeout(secs(2.0), huge)
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(matches!(err, ArbiterError::VramTooLarge { .. }), "{err:?}");
+    assert_eq!(
+        rig.card.count("unload"),
+        unloads,
+        "oversized job unloaded the LLM"
+    );
+    assert_eq!(rig.status().await.state, Phase::Llm);
+    assert!(rig.card.is_loaded("big"));
+    assert!(rig.status().await.queue.is_empty());
+    assert_eq!(timeout(secs(2.0), rig.chat("big")).await.unwrap(), 200);
+    // A job that fits is served.
+    let small = rig.spawn_acquire("batch", Vram::Mib(6000), false, "small");
+    let lease = granted(small).await;
+    assert_eq!(lease.vram(), Vram::Mib(6000));
+    assert_eq!(rig.card.count("unload"), unloads + 1);
+    drop(lease);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiter_that_becomes_feasible_later_is_granted() {
+    let rig = Rig::start(|_| {}).await;
+    rig.card.set_job_vram(10000);
+    let acq = rig.spawn_acquire("batch", Vram::Mib(20000), false, "big-job");
+    rig.wait_for(|st, _| st.state == Phase::Jobs && st.queue.iter().any(|w| w.name == "big-job"))
+        .await;
+    sleep(secs(0.3)).await;
+    assert!(!acq.is_finished());
+    // Other processes release their VRAM: the waiter must still be served.
+    rig.card.set_job_vram(0);
+    rig.handle.wake();
+    let lease = granted(acq).await;
+    assert_eq!(lease.vram(), Vram::Mib(20000));
+    drop(lease);
+}

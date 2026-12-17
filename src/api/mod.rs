@@ -533,6 +533,13 @@ impl Api {
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
         }
+        if let Err(e) = self
+            .arbiter
+            .check_vram(&lease_req.card, lease_req.vram)
+            .await
+        {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
+        }
         let owner = lease_req.name.clone();
         let fresh = match self.holds.get(&owner) {
             Some(h) if h.class == lease_req.class && h.pid == pid => false,
@@ -607,6 +614,13 @@ impl Api {
             Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
         };
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
+        }
+        if let Err(e) = self
+            .arbiter
+            .check_vram(&lease_req.card, lease_req.vram)
+            .await
+        {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
         }
         if lease_req.resume_id.is_some() {

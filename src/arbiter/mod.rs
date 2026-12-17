@@ -564,6 +564,13 @@ pub enum ArbiterError {
     NoEnv(String),
     #[error("{0}")]
     MixedVendors(String),
+    /// The requested VRAM cannot fit on the selected card(s) even when empty.
+    #[error("VRAM request of {requested} MiB exceeds usable VRAM ({usable} MiB) on {card}")]
+    VramTooLarge {
+        requested: Mib,
+        usable: Mib,
+        card: String,
+    },
     /// Refused at once by a holder's `deny`: the reason and hint.
     #[error("{0}")]
     Denied(String),
@@ -733,6 +740,12 @@ enum Msg {
     Revoke(String, oneshot::Sender<Result<String, String>>),
     /// Whether a lease or LLM request of this class is refused now (`deny`), and why.
     Denied(String, oneshot::Sender<Option<String>>),
+    /// Whether a lease request's VRAM can fit on the card(s) it selects.
+    CheckVram {
+        sel: CardSel,
+        vram: Vram,
+        reply: oneshot::Sender<Result<(), ArbiterError>>,
+    },
     /// New classes and tuning from a config reload.
     Reload(Box<(Classes, Tuning)>),
     Status(oneshot::Sender<Status>),
@@ -879,6 +892,19 @@ impl Handle {
             }
             CardSel::All => self.check_set(&self.cards.iter().collect::<Vec<_>>()),
         }
+    }
+
+    /// Check that a lease's VRAM could fit on the card(s) it selects, even when empty.
+    /// Accepts anything while a card's total is unknown.
+    pub async fn check_vram(&self, sel: &CardSel, vram: Vram) -> Result<(), ArbiterError> {
+        self.check_card(sel)?;
+        let (reply, rx) = oneshot::channel();
+        self.send(Msg::CheckVram {
+            sel: sel.clone(),
+            vram,
+            reply,
+        })?;
+        rx.await.map_err(|_| ArbiterError::Closed)?
     }
 
     /// Several cards in one lease: each needs env, and the env must merge.

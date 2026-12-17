@@ -57,10 +57,12 @@ a yieldable multi-card lease is asked to yield, as a single-card one would be.
 
 Errors come back as plain HTTP 400 with a JSON body, for example
 `{"error": "unknown class 'x'; known: realtime, llm, interactive, background, batch"}`. An
-unknown card is `{"error": "unknown card 'x'; known: gpu0, gpu1"}`. `"any"` and `card_count`
-are refused when not enough cards can be steered, that is, have an env (with several cards).
-A lease on several cards is refused when one of them has no env, when a card is listed twice,
-and when two cards of different vendors set the same variable (see `config.md`).
+unknown card is `{"error": "unknown card 'x'; known: gpu0, gpu1"}`. A VRAM size larger than a
+selected card's usable total (its total minus `margin_mib`) is refused the same way. `"any"`
+and `card_count` are refused when not enough cards can be steered, that is, have an env (with
+several cards). A lease on several cards is refused when one of them has no env, when a card
+is listed twice, and when two cards of different vendors set the same variable (see
+`config.md`).
 
 On success the answer is `200` with `Content-Type: application/x-ndjson`, chunked, one JSON
 object per line:

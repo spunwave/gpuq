@@ -41,6 +41,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An unload whose backend still reports models loaded after `settle_timeout` now fails and
   backs off instead of granting the card over the loaded model; waiting jobs say why. The
   timeout counts from the unload itself, not from before the slot saves.
+- A lease asking for more VRAM than a card can ever offer (its total minus `margin_mib`) is
+  refused with a 400 instead of waiting forever, and a queued one is refused (`denied` event)
+  as soon as the card's size is known. Such a job no longer unloads the LLM or holds back
+  other work; whether a job fits on an emptied card is judged by the card's size only.
 
 ### Security
 
