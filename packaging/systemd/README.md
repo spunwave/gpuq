@@ -10,6 +10,11 @@ sudo systemctl enable --now gpuq
 
 Logs are in `journalctl -u gpuq`.
 
+`gpuq run` and the other commands that change something need the API token. For users other
+than `gpuq`, set `token_file = "/var/lib/gpuq/api-token"` under `[api]` in
+`/etc/gpuq/config.toml`, restart, and add them to the `gpuq` group: the daemon creates the file
+mode `0640`, readable by that group (`docs/config.md`, "Sharing the token").
+
 To control `systemctl --user` services such as ComfyUI, use `gpuq.user.service` instead
 (`systemctl --user enable --now gpuq`, with `loginctl enable-linger` so it runs without a
 login session).

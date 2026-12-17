@@ -42,6 +42,28 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   backs off instead of granting the card over the loaded model; waiting jobs say why. The
   timeout counts from the unload itself, not from before the slot saves.
 
+### Security
+
+- **Breaking:** the control API authenticates. Mutating routes (`POST /lease`, `/release`,
+  `/hold`, `/reload`, `/desktop/release`, `/desktop/restore`) answer `401` without
+  `Authorization: Bearer <token>` and `415` without `Content-Type: application/json`, and
+  refuse a foreign `Origin` (`403`). Every route but `/healthz` refuses a `Host` that does not
+  name the daemon (`403`, DNS rebinding). On a non-loopback `[api] host` the read-only routes
+  need the token too, and such a host is refused unless `token_file` or `token` is set.
+- New `[api] token_file` and `[api] token`. The daemon and the CLI look for the token in the
+  same order: `GPUQ_TOKEN`, `token_file`, `token`, then `~/.local/state/gpuq/api-token`, which
+  the daemon generates (mode `0600`) and keeps across restarts when nothing is configured. A
+  `token_file` the daemon creates is mode `0640`, for sharing by group. The daemon logs where
+  its token comes from, and refuses to start when it would have to generate one but has no
+  `XDG_STATE_HOME` or `HOME` to keep it in. A refused CLI says where its token came from.
+
+Upgrading: with the daemon and its clients under one user, nothing to do. When other users
+run `gpuq` against it (the packaged `gpuq` system user, or a daemon run from someone else's
+account), set `[api] token_file` to a path the daemon can create, restart it, and add those
+users to the daemon's group (`docs/config.md`, "Sharing the token"); or hand them the token
+through `GPUQ_TOKEN`. Scripts that call the API directly need the two headers
+(`docs/lease-api.md`).
+
 ## [0.4.1] - 2026-11-10
 
 ### Added

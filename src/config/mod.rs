@@ -11,6 +11,7 @@ mod class;
 mod desktop;
 mod immich;
 mod service;
+pub mod token;
 mod vram;
 
 use std::collections::{BTreeMap, HashSet};
@@ -157,6 +158,11 @@ impl Default for Gate {
 pub struct Api {
     pub host: String,
     pub port: u16,
+    /// Bearer token for the API (see [`token`] for the order of the sources).
+    pub token: Option<String>,
+    /// A file holding the token, created (mode 0640) by the daemon when missing, so the
+    /// users of its group can read it. Excludes `token`.
+    pub token_file: Option<PathBuf>,
     /// Keep per-class queue wait statistics and show them in `status` (off by default).
     pub wait_stats: bool,
     /// Prefix for the on-demand `/procs` scan of other users' processes, e.g.
@@ -172,14 +178,18 @@ impl Api {
         if let Some(p) = &self.holds_file {
             return Some(p.clone());
         }
-        let env = |k: &str| {
-            std::env::var_os(k)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let dir = env("XDG_STATE_HOME").or_else(|| env("HOME").map(|h| h.join(".local/state")))?;
+        let dir = state_dir()?;
         Some(dir.join("gpuq/holds.json"))
     }
+}
+
+fn state_dir() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    env("XDG_STATE_HOME").or_else(|| env("HOME").map(|h| h.join(".local/state")))
 }
 
 impl Default for Api {
@@ -187,6 +197,8 @@ impl Default for Api {
         Api {
             host: "127.0.0.1".into(),
             port: 9390,
+            token: None,
+            token_file: None,
             wait_stats: false,
             procs_elevate: Vec::new(),
             holds_file: None,
@@ -582,6 +594,30 @@ impl Config {
         if self.api.port == 0 {
             p.push("api.port must be non-zero".into());
         }
+        if let Some(t) = &self.api.token {
+            if !token::valid(t) {
+                p.push("api.token must be non-empty printable ASCII without spaces".into());
+            }
+        }
+        match &self.api.token_file {
+            Some(_) if self.api.token.is_some() => {
+                p.push("api.token and api.token_file are exclusive; keep one".into());
+            }
+            Some(f) if !f.is_absolute() => {
+                p.push(format!(
+                    "api.token_file must be an absolute path, not {f:?}"
+                ));
+            }
+            _ => {}
+        }
+        let has_token = self.api.token.is_some() || self.api.token_file.is_some();
+        if !is_loopback_host(&self.api.host) && !has_token {
+            p.push(format!(
+                "api.host {:?} is not loopback; set api.token_file or api.token, or bind to \
+                 127.0.0.1",
+                self.api.host
+            ));
+        }
         if !is_http_url(&self.gate.backend) {
             p.push(format!(
                 "gate.backend must be an http(s) URL, not {:?}",
@@ -975,4 +1011,14 @@ fn is_http_url(u: &str) -> bool {
 
 fn is_wildcard(host: &str) -> bool {
     matches!(host, "*" | "0.0.0.0" | "::" | "[::]")
+}
+
+/// True for loopback names/IPs (`localhost`, `127.0.0.0/8`, `::1`).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }

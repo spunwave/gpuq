@@ -42,9 +42,11 @@ by priority class and available VRAM. To free a card, gpuq can signal running jo
 start services, and unload models from LLM servers.",
     after_long_help = "Files:\n  \
 /etc/gpuq/config.toml            system configuration\n  \
-~/.config/gpuq/config.toml       user configuration, read when the system one is missing\n\n\
+~/.config/gpuq/config.toml       user configuration, read when the system one is missing\n  \
+~/.local/state/gpuq/api-token    API token the daemon generates when none is configured\n\n\
 Environment:\n  \
 GPUQ_API    address of the control API, used by the client commands\n  \
+GPUQ_TOKEN  API token, before [api] token_file, [api] token and the state file\n  \
 GPUQ_LOG    log filter for the daemon, e.g. debug or gpuq=trace (RUST_LOG also works)\n\n\
 Jobs started by `gpuq run` get GPUQ_LEASE_ID, GPUQ_YIELD_FILE and GPUQ_CARD.\n\n\
 Documentation: https://github.com/spunwave/gpuq"

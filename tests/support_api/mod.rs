@@ -23,6 +23,9 @@ use tokio::time::{sleep, timeout};
 
 pub use common::*;
 
+/// The bearer token `TestApi` configures and its helpers send.
+pub const TOKEN: &str = "test-api-token";
+
 /// What the daemon would report from the backend.
 pub struct StubExtra;
 
@@ -40,6 +43,8 @@ pub struct TestApi {
     pub ping: Duration,
     /// Announced with every grant, like the daemon's `[run] yield_signal`.
     pub yield_signal: Option<String>,
+    /// The `[api] host` the API believes it is bound to (it always listens on 127.0.0.1).
+    pub bind_host: Option<String>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -58,6 +63,7 @@ impl TestApi {
             addr,
             ping,
             yield_signal: Some(signal.to_owned()),
+            bind_host: None,
             stop: None,
             task: None,
         };
@@ -107,6 +113,25 @@ impl TestApi {
             addr,
             ping,
             yield_signal: None,
+            bind_host: None,
+            stop: None,
+            task: None,
+        };
+        t.serve(listener);
+        t
+    }
+
+    /// An API configured as bound to `host` (`[api] host`), still listening on 127.0.0.1.
+    pub async fn start_bound(ping: Duration, host: &str) -> TestApi {
+        let rig = Rig::start(|_| {}).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut t = TestApi {
+            rig,
+            addr,
+            ping,
+            yield_signal: None,
+            bind_host: Some(host.to_owned()),
             stop: None,
             task: None,
         };
@@ -117,6 +142,7 @@ impl TestApi {
     fn serve(&mut self, listener: TcpListener) {
         let me = std::process::id();
         let mut api = Api::new(self.rig.handle.clone(), Arc::new(StubExtra))
+            .with_token(TOKEN)
             .with_ping_interval(self.ping)
             // A fake scan: this test process holds 1500 MiB on gpu0.
             .with_procs(Arc::new(move || {
@@ -126,6 +152,9 @@ impl TestApi {
             }));
         if let Some(sig) = &self.yield_signal {
             api = api.with_yield_signal(sig.clone());
+        }
+        if let Some(host) = &self.bind_host {
+            api = api.with_host(host.clone());
         }
         let (stop, rx) = oneshot::channel();
         self.stop = Some(stop);
@@ -167,6 +196,8 @@ impl TestApi {
     pub async fn lease(&self, body: Value) -> (u16, Events) {
         let resp = client()
             .post(self.url("/lease"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
             .body(body.to_string())
             .send()
             .await
@@ -190,6 +221,7 @@ impl TestApi {
     pub async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let r = client()
             .post(self.url(path))
+            .header("Authorization", format!("Bearer {TOKEN}"))
             .json(&body)
             .send()
             .await
@@ -202,6 +234,7 @@ impl TestApi {
     pub async fn post_lease_raw(&self, body: Value) -> (u16, Value) {
         let r = client()
             .post(self.url("/lease"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
             .json(&body)
             .send()
             .await
@@ -216,6 +249,8 @@ impl TestApi {
     pub async fn post_raw(&self, body: &'static str) -> (u16, Value) {
         let r = client()
             .post(self.url("/lease"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
             .body(body)
             .send()
             .await

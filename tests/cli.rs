@@ -21,6 +21,7 @@ fn gpuq(addr: SocketAddr, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_gpuq"));
     cmd.args(args)
         .env("GPUQ_API", addr.to_string())
+        .env("GPUQ_TOKEN", TOKEN)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -308,6 +309,25 @@ async fn status_shows_a_lease() {
     let _lease = api.rig.lease("batch", 2000, true, "shown").await;
     let d = run(api.addr, &["status"]).await;
     assert!(d.out.contains("batch/shown vram=2000MiB"), "{}", d.out);
+}
+
+#[tokio::test]
+async fn client_reads_token_from_client_file() {
+    let api = api().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("gpuq")).unwrap();
+    std::fs::write(dir.path().join("gpuq/api-token"), format!("{TOKEN}\n")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gpuq"));
+    cmd.args(["run", "--vram", "1G", "--", "true"])
+        .env("GPUQ_API", api.addr.to_string())
+        .env_remove("GPUQ_TOKEN")
+        .env("XDG_STATE_HOME", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
 }
 
 #[tokio::test]

@@ -409,6 +409,8 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         _ => Some(bind("gate", &cfg.gate.host, cfg.gate.port).await?),
     };
     let api_listener = bind("api", &cfg.api.host, cfg.api.port).await?;
+    let (api_token, token_source) = crate::config::token::for_daemon(&cfg.api)?;
+    tracing::info!("api: clients authenticate with the token from {token_source}");
 
     let desktop_probe = cards
         .iter()
@@ -492,6 +494,8 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         Arc::new(move || reload_config(path.as_deref(), &cur, &h))
     };
     let mut api = Api::new(handle.clone(), extra)
+        .with_token(api_token)
+        .with_host(cfg.api.host.clone())
         .with_yield_signal(cfg.run.yield_signal.clone())
         .with_reload(reloader.clone())
         .with_procs(proc_scan(scan_cards, cfg.api.procs_elevate.clone()))
