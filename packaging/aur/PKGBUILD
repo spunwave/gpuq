@@ -1,6 +1,6 @@
 # Maintainer: spunwave <contact@spunwave.com>
 pkgname=gpuq
-pkgver=0.4.1
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='GPU scheduler for Linux'
 arch=(x86_64 aarch64)
@@ -11,7 +11,7 @@ makedepends=(cargo)
 backup=('etc/gpuq/config.toml')
 options=('!lto')  # makepkg's LTO flags break ring's assembly at link time
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('8517e2277a8a8465c86d6af27716a8b978cee895c012081eb6e1b48028bf2247')
+sha256sums=('9e28954fbbc1c1329a8c1a66289e9832977a9422bd01811c56f73816c7989b09')
 
 prepare() {
   cd "$pkgname-$pkgver"
