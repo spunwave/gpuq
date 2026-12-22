@@ -59,7 +59,8 @@ locations (`/etc/gpuq/config.toml`, else `~/.config/gpuq/config.toml`).
 ### Sharing the token
 
 When the daemon runs as one user (the packaged `gpuq` system user, or someone's account) and
-other users run `gpuq run`, give them the token through a group-readable `token_file`:
+other users run `gpuq run`, give them the token through a group-readable `token_file`. A config
+written by `sudo gpuq setup` has this already:
 
 ```toml
 [api]

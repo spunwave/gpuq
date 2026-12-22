@@ -7,15 +7,12 @@ use std::process::ExitCode;
 use serde_json::Value;
 
 use super::client::{self, ClientError};
-use super::{say, EX_UNAVAILABLE};
+use super::{not_running, say};
 
 pub async fn status(addr: &str, json: bool) -> ExitCode {
     let st = match client::get_json(addr, "/status").await {
         Ok(st) => st,
-        Err(ClientError::Down(_)) => {
-            say(&format!("gpuq is not running ({addr})"));
-            return ExitCode::from(EX_UNAVAILABLE);
-        }
+        Err(ClientError::Down(_)) => return not_running(addr),
         Err(e) => {
             say(&e.to_string());
             return ExitCode::FAILURE;
@@ -33,10 +30,7 @@ pub async fn status(addr: &str, json: bool) -> ExitCode {
 pub async fn why(addr: &str, who: &str) -> ExitCode {
     let st = match client::get_json(addr, "/status").await {
         Ok(st) => st,
-        Err(ClientError::Down(_)) => {
-            say(&format!("gpuq is not running ({addr})"));
-            return ExitCode::from(EX_UNAVAILABLE);
-        }
+        Err(ClientError::Down(_)) => return not_running(addr),
         Err(e) => {
             say(&e.to_string());
             return ExitCode::FAILURE;
@@ -57,10 +51,7 @@ pub async fn why(addr: &str, who: &str) -> ExitCode {
 pub async fn procs(addr: &str, json: bool) -> ExitCode {
     let v = match client::get_json(addr, "/procs").await {
         Ok(v) => v,
-        Err(ClientError::Down(_)) => {
-            say(&format!("gpuq is not running ({addr})"));
-            return ExitCode::from(EX_UNAVAILABLE);
-        }
+        Err(ClientError::Down(_)) => return not_running(addr),
         Err(e) => {
             say(&e.to_string());
             return ExitCode::FAILURE;

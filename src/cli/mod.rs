@@ -4,6 +4,7 @@
 //! The `gpuq` command line: the daemon, and clients that talk to its control API.
 //!
 //! ```text
+//! gpuq setup [--system] [--dry-run] [--remove [--purge]]
 //! gpuq daemon [-c config] [-v]
 //! gpuq check-config [-c config] [--strict]
 //! gpuq status [--json]
@@ -19,6 +20,7 @@ mod client;
 mod daemon;
 mod desktop;
 mod run;
+mod setup;
 mod status;
 
 use std::path::PathBuf;
@@ -31,6 +33,9 @@ use crate::arbiter::Vram;
 
 /// Exit code (EX_UNAVAILABLE) when gpuq is not running.
 pub const EX_UNAVAILABLE: u8 = 69;
+
+/// Where the control API is unless the config, `--api` or `GPUQ_API` says otherwise.
+const DEFAULT_API: &str = "127.0.0.1:9390";
 
 #[derive(Parser)]
 #[command(
@@ -61,6 +66,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Set gpuq up: write a config, start the service, check that you can run jobs. For you
+    /// alone, or as root for every user of the machine. Safe to run again, also after an
+    /// upgrade.
+    Setup(setup::SetupArgs),
     /// Run the daemon.
     Daemon {
         /// Config file (default: search the usual places).
@@ -140,8 +149,9 @@ pub fn main() -> ExitCode {
     let api = cli
         .api
         .or_else(|| std::env::var("GPUQ_API").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "127.0.0.1:9390".to_owned());
+        .unwrap_or_else(|| DEFAULT_API.to_owned());
     match cli.cmd {
+        Cmd::Setup(args) => setup::setup(args),
         Cmd::Daemon { config, verbose } => daemon::run_daemon(config, verbose),
         Cmd::CheckConfig { config, strict } => daemon::check_config(config, strict),
         Cmd::Status { json } => block_on(status::status(&api, json)),
@@ -190,15 +200,19 @@ async fn simple(addr: &str, path: &str, body: serde_json::Value) -> ExitCode {
             say(v.get("error").and_then(|m| m.as_str()).unwrap_or("refused"));
             ExitCode::FAILURE
         }
-        Err(client::ClientError::Down(_)) => {
-            say(&format!("gpuq is not running ({addr})"));
-            ExitCode::from(EX_UNAVAILABLE)
-        }
+        Err(client::ClientError::Down(_)) => not_running(addr),
         Err(e) => {
             say(&e.to_string());
             ExitCode::FAILURE
         }
     }
+}
+
+/// Report that nothing answers at `addr`, with the command to run next.
+fn not_running(addr: &str) -> ExitCode {
+    say(&format!("gpuq is not running ({addr})"));
+    say(&setup::not_running_hint(addr));
+    ExitCode::from(EX_UNAVAILABLE)
 }
 
 fn say(msg: &str) {
