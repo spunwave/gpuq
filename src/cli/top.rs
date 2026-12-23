@@ -5,16 +5,20 @@
 //!
 //! The screen is drawn from the `/status` JSON alone, polled every `--interval`. Keys turn
 //! into the same requests the other client commands send.
+use std::cell::Cell as StdCell;
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen};
+use ratatui::crossterm::{cursor, execute};
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::{json, Value};
 
@@ -51,12 +55,12 @@ pub fn top(addr: &str, interval: f64) -> ExitCode {
         }
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    // SIGTERM, SIGHUP or SIGQUIT end the loop like `q`, so the terminal is restored.
+    // Signals end the loop like `q`, so the terminal is restored.
     if let Err(e) = rt.block_on(watch_signals(tx.clone())) {
         say(&format!("cannot watch signals: {e}"));
         return ExitCode::FAILURE;
     }
-    let every = Duration::from_secs_f64(interval.max(0.2));
+    let every = refresh(interval);
     let mut term = match ratatui::try_init() {
         Ok(t) => t,
         Err(e) => {
@@ -76,44 +80,97 @@ pub fn top(addr: &str, interval: f64) -> ExitCode {
     }
 }
 
-/// What the worker thread sends back to the UI loop.
+/// The time between refreshes: at least 0.2 s, at most a day (`inf` and huge numbers too).
+fn refresh(secs: f64) -> Duration {
+    let secs = if secs.is_nan() { 1.0 } else { secs };
+    Duration::from_secs_f64(secs.clamp(0.2, 86_400.0))
+}
+
+/// What the UI loop waits for.
 enum Back {
     Status(Result<Value, String>),
     Done(Result<Done, String>),
+    Input(Event),
+    /// The terminal cannot be read any more.
+    Lost(std::io::Error),
     Quit,
+    /// SIGTSTP: give the terminal back, then stop.
+    Stop,
+    /// SIGCONT: take the terminal again.
+    Cont,
 }
 
-async fn watch_signals(tx: std::sync::mpsc::Sender<Back>) -> std::io::Result<()> {
+/// How long the loop may take to end after a signal before the process exits anyway (writing
+/// to a frozen terminal blocks).
+const QUIT_GRACE: Duration = Duration::from_secs(1);
+
+async fn watch_signals(tx: Sender<Back>) -> std::io::Result<()> {
+    use nix::libc::{SIGCONT, SIGTSTP};
     use tokio::signal::unix::{signal, SignalKind};
+    let mut int = signal(SignalKind::interrupt())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut quit = signal(SignalKind::quit())?;
+    let mut stop = signal(SignalKind::from_raw(SIGTSTP))?;
+    let mut cont = signal(SignalKind::from_raw(SIGCONT))?;
     tokio::spawn(async move {
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
-            _ = quit.recv() => {}
+        loop {
+            let back = tokio::select! {
+                _ = int.recv() => Back::Quit,
+                _ = term.recv() => Back::Quit,
+                _ = hup.recv() => Back::Quit,
+                _ = quit.recv() => Back::Quit,
+                _ = stop.recv() => Back::Stop,
+                _ = cont.recv() => Back::Cont,
+            };
+            let quits = matches!(back, Back::Quit);
+            let _ = tx.send(back);
+            if quits {
+                tokio::time::sleep(QUIT_GRACE).await;
+                let _ = disable_raw_mode();
+                std::process::exit(0);
+            }
         }
-        let _ = tx.send(Back::Quit);
     });
     Ok(())
 }
 
-/// How often the loop looks for answers from the worker while no key is pressed.
-const TICK: Duration = Duration::from_millis(50);
+/// Read the terminal on a thread of its own: once the terminal is gone, crossterm's read never
+/// returns, and the UI loop must still end.
+fn watch_input(tx: Sender<Back>) {
+    std::thread::spawn(move || loop {
+        let back = match event::read() {
+            Ok(e) => Back::Input(e),
+            Err(e) => Back::Lost(e),
+        };
+        let lost = matches!(back, Back::Lost(_));
+        if tx.send(back).is_err() || lost {
+            return;
+        }
+    });
+}
+
+/// Set the terminal up again after a stop: the shell used it meanwhile.
+fn retake(term: &mut DefaultTerminal) -> std::io::Result<()> {
+    // Off first: crossterm still counts it as on when the process was stopped by SIGSTOP.
+    disable_raw_mode()?;
+    enable_raw_mode()?;
+    execute!(std::io::stdout(), EnterAlternateScreen, cursor::Hide)?;
+    term.clear()
+}
 
 fn run_loop(
     rt: &tokio::runtime::Runtime,
     term: &mut DefaultTerminal,
     mut app: App,
     every: Duration,
-    tx: std::sync::mpsc::Sender<Back>,
-    rx: std::sync::mpsc::Receiver<Back>,
+    tx: Sender<Back>,
+    rx: Receiver<Back>,
 ) -> std::io::Result<()> {
+    watch_input(tx.clone());
     let mut next = Instant::now();
     // One status request at a time; the next one is asked for `every` after it answers.
     let mut polling = false;
-    let mut dirty = true;
     loop {
         if !polling && Instant::now() >= next {
             polling = true;
@@ -122,8 +179,21 @@ fn run_loop(
                 let _ = tx.send(Back::Status(get(&addr, "/status").await));
             });
         }
-        while let Ok(back) = rx.try_recv() {
-            match back {
+        term.draw(|f| app.draw(f))?;
+        // While a request runs, its answer ends the wait.
+        let wait = if polling {
+            TIMEOUT
+        } else {
+            next.saturating_duration_since(Instant::now())
+        };
+        let mut back = match rx.recv_timeout(wait) {
+            Ok(b) => Some(b),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        // Everything that came in meanwhile, then one redraw.
+        while let Some(b) = back {
+            match b {
                 Back::Status(r) => {
                     app.update(r);
                     polling = false;
@@ -134,31 +204,27 @@ fn run_loop(
                     // Show the effect at once.
                     next = Instant::now();
                 }
+                Back::Input(Event::Key(k)) if k.kind == KeyEventKind::Press => match app.key(k) {
+                    Step::Quit => return Ok(()),
+                    Step::Send(req) => {
+                        app.note = Some(("sent; waiting for gpuq".into(), false));
+                        let (tx, addr) = (tx.clone(), app.addr.clone());
+                        rt.spawn(async move {
+                            let _ = tx.send(Back::Done(perform(&addr, &req).await));
+                        });
+                    }
+                    Step::None => {}
+                },
+                Back::Input(_) => {}
+                Back::Lost(e) => return Err(e),
                 Back::Quit => return Ok(()),
-            }
-            dirty = true;
-        }
-        if dirty {
-            term.draw(|f| app.draw(f))?;
-            dirty = false;
-        }
-        if !event::poll(TICK)? {
-            continue;
-        }
-        dirty = true;
-        match event::read()? {
-            Event::Key(k) if k.kind == KeyEventKind::Press => match app.key(k) {
-                Step::Quit => return Ok(()),
-                Step::Send(req) => {
-                    app.note = Some(("sent; waiting for gpuq".into(), false));
-                    let (tx, addr) = (tx.clone(), app.addr.clone());
-                    rt.spawn(async move {
-                        let _ = tx.send(Back::Done(perform(&addr, &req).await));
-                    });
+                Back::Stop => {
+                    ratatui::restore();
+                    let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
                 }
-                Step::None => {}
-            },
-            _ => {}
+                Back::Cont => retake(term)?,
+            }
+            back = rx.try_recv().ok();
         }
     }
 }
@@ -221,8 +287,51 @@ async fn perform(addr: &str, req: &Req) -> Result<Done, String> {
             ))
         }
         Req::Release(body) => post(addr, "/release", body).await.map(Done::Note),
+        Req::Drop(name) => {
+            still_queued(&get(addr, "/status").await?, name)?;
+            post(addr, "/release", &json!({ "id": name }))
+                .await
+                .map(Done::Note)
+        }
+        Req::EndHold(owner) => {
+            still_held(&get(addr, "/status").await?, owner)?;
+            post(addr, "/release", &json!({ "owner": owner }))
+                .await
+                .map(Done::Note)
+        }
         Req::Hold(body) => post(addr, "/hold", body).await.map(Done::Note),
         Req::Reload => post(addr, "/reload", &json!({})).await.map(Done::Note),
+    }
+}
+
+/// Whether `POST /release` would drop the queued job `name`. It looks for a lease of that name
+/// first, so with one there it would end a running job instead.
+fn still_queued(st: &Value, name: &str) -> Result<(), String> {
+    if let Some(l) = arr(st, "leases")
+        .iter()
+        .find(|l| s(l, "id") == name || s(l, "name") == name)
+    {
+        return Err(format!(
+            "not dropped: lease {} is also named {name}, and gpuq would end that one",
+            s(l, "id")
+        ));
+    }
+    if arr(st, "queue")
+        .iter()
+        .any(|w| s(w, "kind") != "llm" && s(w, "name") == name)
+    {
+        Ok(())
+    } else {
+        Err(format!("{name} is not queued any more"))
+    }
+}
+
+/// Whether `owner` still has a hold. Without one, `POST /release` would end a lease of that name.
+fn still_held(st: &Value, owner: &str) -> Result<(), String> {
+    if arr(st, "holds").iter().any(|h| s(h, "owner") == owner) {
+        Ok(())
+    } else {
+        Err(format!("{owner} has no hold any more"))
     }
 }
 
@@ -231,6 +340,10 @@ async fn perform(addr: &str, req: &Req) -> Result<Done, String> {
 enum Req {
     /// `POST /release` with this body.
     Release(Value),
+    /// Drop the queued job of this name.
+    Drop(String),
+    /// Release the hold of this owner.
+    EndHold(String),
     /// `POST /hold` with this body.
     Hold(Value),
     Reload,
@@ -273,6 +386,28 @@ impl Pane {
             Pane::Holds => "holds",
         }
     }
+
+    /// The fields that tell one row of the pane from another.
+    fn identity(self) -> &'static [&'static str] {
+        match self {
+            Pane::Leases => &["id"],
+            Pane::Queue => &["kind", "class", "name", "vram", "card"],
+            Pane::Holds => &["owner"],
+        }
+    }
+
+    /// Where row `sel` of `old` is in `new`: the same lease, job or hold, or when it is gone
+    /// the row now in its place. Jobs that look the same keep their order.
+    fn follow(self, old: &[Value], sel: usize, new: &[Value]) -> usize {
+        let last = new.len().saturating_sub(1);
+        let Some(row) = old.get(sel) else {
+            return sel.min(last);
+        };
+        let same = |v: &&Value| self.identity().iter().all(|k| s(v, k) == s(row, k));
+        let nth = old[..sel].iter().filter(same).count();
+        let at: Vec<usize> = (0..new.len()).filter(|&i| same(&&new[i])).collect();
+        at.get(nth).or(at.last()).copied().unwrap_or(sel.min(last))
+    }
 }
 
 #[derive(Debug)]
@@ -280,7 +415,8 @@ enum Popup {
     Text {
         title: String,
         body: String,
-        scroll: u16,
+        /// The first line shown; drawing keeps it within the text.
+        scroll: StdCell<usize>,
     },
     Confirm {
         prompt: String,
@@ -326,8 +462,8 @@ impl App {
         match r {
             Ok(st) => {
                 for p in Pane::ALL {
-                    let len = arr(&st, p.key()).len();
-                    self.sel[p.idx()] = self.sel[p.idx()].min(len.saturating_sub(1));
+                    self.sel[p.idx()] =
+                        p.follow(self.rows(p), self.sel[p.idx()], arr(&st, p.key()));
                 }
                 self.st = Some(st);
                 self.err = None;
@@ -341,11 +477,15 @@ impl App {
         match r {
             Ok(Done::Note(m)) => self.note = Some((m, false)),
             Ok(Done::Show(title, body)) => {
-                self.popup = Some(Popup::Text {
-                    title,
-                    body,
-                    scroll: 0,
-                })
+                self.note = None;
+                // A late answer does not replace what is open, such as a half-typed hold.
+                if self.popup.is_none() {
+                    self.popup = Some(Popup::Text {
+                        title,
+                        body,
+                        scroll: StdCell::new(0),
+                    });
+                }
             }
             Err(e) => self.note = Some((e, true)),
         }
@@ -362,6 +502,12 @@ impl App {
     fn key(&mut self, k: KeyEvent) -> Step {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             return Step::Quit;
+        }
+        // Ctrl-R is not r, and Ctrl-H is not a letter to type.
+        if k.modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Step::None;
         }
         if let Some(p) = self.popup.take() {
             return self.popup_key(p, k);
@@ -426,19 +572,19 @@ impl App {
                 body,
                 scroll,
             } => {
-                let scroll = match k.code {
+                let at = scroll.get();
+                scroll.set(match k.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => return Step::None,
-                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
-                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
-                    KeyCode::PageDown | KeyCode::Char(' ') => scroll.saturating_add(10),
-                    KeyCode::PageUp => scroll.saturating_sub(10),
-                    _ => scroll,
-                };
-                let max = u16::try_from(body.lines().count()).unwrap_or(u16::MAX);
+                    KeyCode::Down | KeyCode::Char('j') => at + 1,
+                    KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => at + 10,
+                    KeyCode::PageUp => at.saturating_sub(10),
+                    _ => at,
+                });
                 self.popup = Some(Popup::Text {
                     title,
                     body,
-                    scroll: scroll.min(max.saturating_sub(1)),
+                    scroll,
                 });
                 Step::None
             }
@@ -496,7 +642,7 @@ impl App {
         self.popup = Some(Popup::Text {
             title: format!("Why: {who}"),
             body,
-            scroll: 0,
+            scroll: StdCell::new(0),
         });
     }
 
@@ -504,7 +650,7 @@ impl App {
         let Some(row) = self.selected() else {
             return;
         };
-        let (prompt, body) = match self.pane {
+        let (prompt, req) = match self.pane {
             Pane::Leases => (
                 format!(
                     "End lease {} {}/{}? Its job is asked to stop.",
@@ -512,28 +658,41 @@ impl App {
                     s(row, "class"),
                     s(row, "name")
                 ),
-                json!({ "id": s(row, "id") }),
+                Req::Release(json!({ "id": s(row, "id") })),
             ),
+            Pane::Queue if s(row, "kind") == "llm" => {
+                self.note = Some(("an LLM request cannot be dropped".into(), true));
+                return;
+            }
             Pane::Queue => (
                 format!(
                     "Drop queued {}/{} from the queue?",
                     s(row, "class"),
                     s(row, "name")
                 ),
-                json!({ "id": s(row, "name") }),
+                Req::Drop(s(row, "name").to_owned()),
             ),
             Pane::Holds => (
                 format!("Release the hold of {}?", s(row, "owner")),
-                json!({ "owner": s(row, "owner") }),
+                Req::EndHold(s(row, "owner").to_owned()),
             ),
         };
-        self.popup = Some(Popup::Confirm {
-            prompt,
-            req: Req::Release(body),
-        });
+        self.popup = Some(Popup::Confirm { prompt, req });
     }
 
     fn draw(&self, f: &mut Frame) {
+        self.draw_all(f);
+        // Names come from whoever asked for a lease: nothing in them may reach the terminal as
+        // a control sequence.
+        for c in &mut f.buffer_mut().content {
+            if c.symbol().chars().any(unsafe_char) {
+                let clean = c.symbol().replace(char::is_control, "\u{fffd}");
+                c.set_symbol(&clean.replace(unsafe_char, ""));
+            }
+        }
+    }
+
+    fn draw_all(&self, f: &mut Frame) {
         let area = f.area();
         let Some(st) = &self.st else {
             let [head, foot] =
@@ -560,8 +719,14 @@ impl App {
         let cards = arr(st, "cards");
         let holds = arr(st, "holds");
         let overdue = overdue_lines(st);
-        let [head, _, cards_a, _, leases, queue, holds_a, recent, foot] = Layout::vertical([
+        // The state, the error and the answer to the last key stay on a short terminal.
+        let [head, middle, foot] = Layout::vertical([
             Constraint::Length(2),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let [_, cards_a, _, leases, queue, holds_a, recent] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(cards.len().max(1) as u16),
             Constraint::Length(1),
@@ -574,9 +739,8 @@ impl App {
             }),
             // Recent events give way first on a short terminal.
             Constraint::Min(0),
-            Constraint::Length(1),
         ])
-        .areas(area);
+        .areas(middle);
         self.draw_header(f, indent(head), st);
         let colors = lease_colors(st);
         draw_cards(f, indent(cards_a), st, &colors);
@@ -777,17 +941,13 @@ impl App {
                 body,
                 scroll,
             } => {
-                let inner = usize::from((area.width * 90 / 100).saturating_sub(2)).max(1);
-                let rows: usize = body
-                    .lines()
-                    .map(|l| l.chars().count().div_ceil(inner).max(1))
-                    .sum();
-                let r = centered(area, 90, u16::try_from(rows + 2).unwrap_or(u16::MAX));
+                let (r, lines) = text_box(area, body);
+                let page = usize::from(r.height.saturating_sub(2));
+                let at = scroll.get().min(lines.len().saturating_sub(page));
+                scroll.set(at);
                 f.render_widget(Clear, r);
                 f.render_widget(
-                    Paragraph::new(body.as_str())
-                        .wrap(Wrap { trim: false })
-                        .scroll((*scroll, 0))
+                    Paragraph::new(lines.into_iter().skip(at).take(page).collect::<Vec<_>>())
                         .block(
                             Block::bordered()
                                 .title(format!(" {title} "))
@@ -798,22 +958,28 @@ impl App {
                 );
             }
             Popup::Confirm { prompt, .. } => {
-                let r = centered(area, 70, 4);
+                let (r, lines) = text_box(area, prompt);
                 f.render_widget(Clear, r);
                 f.render_widget(
-                    Paragraph::new(prompt.as_str())
-                        .wrap(Wrap { trim: true })
-                        .block(
-                            Block::bordered()
-                                .title(" Confirm ")
-                                .title_bottom(" y yes   any other key cancels ".dim())
-                                .border_style(Style::new().yellow()),
-                        ),
+                    Paragraph::new(lines).block(
+                        Block::bordered()
+                            .title(" Confirm ")
+                            .title_bottom(" y yes   any other key cancels ".dim())
+                            .border_style(Style::new().yellow()),
+                    ),
                     r,
                 );
             }
             Popup::Hold { buf } => {
-                let r = centered(area, 70, 5);
+                let r = centered(area, 90, 4);
+                // The end of a long line stays in view: "> ", the text and the cursor.
+                let room = usize::from(r.width.saturating_sub(5));
+                let mut shown = buf.as_str();
+                while Span::from(shown).width() > room {
+                    let mut rest = shown.chars();
+                    rest.next();
+                    shown = rest.as_str();
+                }
                 f.render_widget(Clear, r);
                 f.render_widget(
                     Paragraph::new(vec![
@@ -823,11 +989,7 @@ impl App {
                             )
                             .dim(),
                         ),
-                        Line::from(vec![
-                            Span::from("> "),
-                            Span::from(buf.as_str()).bold(),
-                            "█".into(),
-                        ]),
+                        Line::from(vec![Span::from("> "), Span::from(shown).bold(), "█".into()]),
                     ])
                     .block(
                         Block::bordered()
@@ -839,11 +1001,10 @@ impl App {
                 );
             }
             Popup::Help => {
-                let text = Text::from(HELP);
-                let r = centered(area, 70, text.lines.len() as u16 + 2);
+                let (r, lines) = text_box(area, HELP);
                 f.render_widget(Clear, r);
                 f.render_widget(
-                    Paragraph::new(text).block(
+                    Paragraph::new(lines).block(
                         Block::bordered()
                             .title(" Keys ")
                             .border_style(Style::new().cyan()),
@@ -860,7 +1021,7 @@ q, esc        quit
 tab, ← →      switch between leases, queue and holds
 ↑ ↓, j k      select a row
 w, enter      why: what the selected row holds or waits for
-r, del        end the selected lease, drop the queued job, or release the hold
+r, del        end the lease, drop the queued job, or release the hold
 h             hold the card until released (CLASS [VRAM] [OWNER])
 p             processes with VRAM on each card, and their leases
 R             reload the config
@@ -983,7 +1144,7 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value, colors: &HashMap<&str, Colo
                 )
             })
             .collect();
-        let leased: u64 = parts.iter().map(|p| p.0).sum();
+        let leased = parts.iter().fold(0u64, |sum, p| sum.saturating_add(p.0));
         parts.push((used.saturating_sub(leased), Color::Gray));
         let ratio = if total == 0 {
             0.0
@@ -1018,7 +1179,7 @@ fn bar(width: usize, total: u64, parts: &[(u64, Color)]) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let (mut sum, mut prev) = (0u64, 0usize);
     for &(mib, color) in parts.iter().filter(|p| p.0 > 0) {
-        sum += mib;
+        sum = sum.saturating_add(mib);
         let end = (sum.min(total) as f64 / total.max(1) as f64 * width as f64).round() as usize;
         let end = end.max(prev + 1).min(width);
         if end > prev {
@@ -1153,7 +1314,7 @@ fn draw_history(f: &mut Frame, area: Rect, st: &Value) {
 
 /// A box `pct` percent wide and `h` rows high (at most the area's) in the middle of `area`.
 fn centered(area: Rect, pct: u16, h: u16) -> Rect {
-    let w = area.width * pct / 100;
+    let w = (u32::from(area.width) * u32::from(pct) / 100) as u16;
     let h = h.min(area.height);
     Rect {
         x: area.x + (area.width - w) / 2,
@@ -1161,6 +1322,50 @@ fn centered(area: Rect, pct: u16, h: u16) -> Rect {
         width: w,
         height: h,
     }
+}
+
+/// `text` wrapped, and the popup it fits in.
+fn text_box(area: Rect, text: &str) -> (Rect, Vec<Line<'static>>) {
+    let width = centered(area, 90, 0).width.saturating_sub(2);
+    let lines = wrap(text, usize::from(width));
+    let h = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    (centered(area, 90, h), lines)
+}
+
+/// `text` as lines at most `width` cells wide, broken after spaces where there are any.
+fn wrap(text: &str, width: usize) -> Vec<Line<'static>> {
+    let cells = |t: &str| Span::from(t).width();
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let (mut cur, mut used) = (String::new(), 0);
+        for word in line.split_inclusive(' ') {
+            if used > 0 && used + cells(word.trim_end()) > width {
+                out.push(Line::from(std::mem::take(&mut cur)));
+                used = 0;
+            }
+            for c in word.chars() {
+                let w = cells(c.encode_utf8(&mut [0; 4]));
+                if used > 0 && used + w > width {
+                    if c == ' ' {
+                        continue;
+                    }
+                    out.push(Line::from(std::mem::take(&mut cur)));
+                    used = 0;
+                }
+                cur.push(c);
+                used += w;
+            }
+        }
+        out.push(Line::from(cur));
+    }
+    out
+}
+
+/// Control characters, and the marks that reorder text (a name could pose as another).
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The `POST /hold` body for `CLASS [VRAM] [OWNER]`; None without a class.
@@ -1213,7 +1418,10 @@ mod tests {
     }
 
     fn screen(a: &App) -> String {
-        let (w, h) = (140, 40);
+        screen_of(a, 140, 40)
+    }
+
+    fn screen_of(a: &App, w: u16, h: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| a.draw(f)).unwrap();
         t.backend()
@@ -1322,6 +1530,9 @@ mod tests {
         assert_eq!(spans[0].content, "█");
         assert_eq!(spans[0].style.fg, Some(Color::Cyan));
         assert_eq!(spans[1].content.chars().count(), 39);
+        // Absurd sizes fill the bar.
+        let huge = (u64::MAX, Color::Cyan);
+        assert_eq!(bar(9, 1, &[huge, huge])[0].content.chars().count(), 9);
     }
 
     #[test]
@@ -1339,13 +1550,13 @@ mod tests {
         press(&mut a, KeyCode::Char('r'));
         assert_eq!(
             press(&mut a, KeyCode::Char('y')),
-            Step::Send(Req::Release(json!({"id": "render"})))
+            Step::Send(Req::Drop("render".into()))
         );
         press(&mut a, KeyCode::Tab);
         press(&mut a, KeyCode::Char('r'));
         assert_eq!(
             press(&mut a, KeyCode::Char('y')),
-            Step::Send(Req::Release(json!({"owner": "steam"})))
+            Step::Send(Req::EndHold("steam".into()))
         );
     }
 
@@ -1424,5 +1635,154 @@ mod tests {
             }
             p => panic!("expected the why popup, got {p:?}"),
         }
+    }
+
+    #[test]
+    fn a_queued_job_is_not_dropped_by_ending_its_namesake() {
+        let mut st = status();
+        assert_eq!(still_queued(&st, "render"), Ok(()));
+        assert!(still_queued(&st, "nobody")
+            .unwrap_err()
+            .contains("not queued any more"));
+        // POST /release would take the running lease of that name.
+        st["leases"][0]["name"] = json!("render");
+        assert!(still_queued(&st, "render").unwrap_err().contains("L1-1"));
+        // Nor is a lease ended once the hold of that name is gone.
+        assert_eq!(still_held(&st, "steam"), Ok(()));
+        st["holds"] = json!([]);
+        assert!(still_held(&st, "steam").is_err());
+    }
+
+    #[test]
+    fn an_llm_request_is_not_offered_for_dropping() {
+        let mut st = status();
+        st["queue"][0]["kind"] = json!("llm");
+        let mut a = app();
+        a.update(Ok(st));
+        press(&mut a, KeyCode::Tab);
+        press(&mut a, KeyCode::Char('r'));
+        assert!(a.popup.is_none());
+        assert!(matches!(&a.note, Some((_, true))));
+    }
+
+    #[test]
+    fn selection_stays_on_its_row_when_others_move() {
+        let mut a = app();
+        press(&mut a, KeyCode::Down);
+        let mut st = status();
+        let gone = st["leases"].as_array_mut().unwrap().remove(0);
+        a.update(Ok(st));
+        assert_eq!(s(a.selected().unwrap(), "id"), "L1-2");
+        let mut st = status();
+        st["leases"].as_array_mut().unwrap().insert(0, gone);
+        a.update(Ok(st));
+        assert_eq!(s(a.selected().unwrap(), "id"), "L1-2");
+        assert_eq!(a.sel[0], 2);
+        // Jobs that look the same keep their order.
+        let job = |n: &str| json!({"kind": "job", "name": n});
+        let (old, new) = (
+            [job("a"), job("x"), job("x")],
+            [job("b"), job("x"), job("a"), job("x")],
+        );
+        assert_eq!(Pane::Queue.follow(&old, 2, &new), 3);
+        assert_eq!(Pane::Queue.follow(&old, 1, &new), 1);
+        assert_eq!(Pane::Queue.follow(&old, 0, &[]), 0);
+    }
+
+    #[test]
+    fn control_characters_in_names_do_not_reach_the_terminal() {
+        let evil = "\x1b]0;t\x07\u{9b}5m\r\n\tx\u{202e}y";
+        let mut st = status();
+        for (list, key) in [("leases", "name"), ("queue", "why"), ("holds", "owner")] {
+            st[list][0][key] = json!(evil);
+        }
+        st["history"][0]["msg"] = json!(evil);
+        st["state"] = json!(evil);
+        let mut a = app();
+        a.update(Ok(st));
+        for code in ['x', 'w', 'q', 'r'] {
+            press(&mut a, KeyCode::Char(code));
+            let out = screen(&a);
+            assert!(!out.replace('\n', "").chars().any(unsafe_char), "{out:?}");
+            assert!(out.contains("\u{fffd}]0;t"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_long_text_scrolls_to_its_end_and_no_further() {
+        let mut a = app();
+        let names: Vec<String> = (0..900).map(|i| format!("batch/q{i}")).collect();
+        a.done(Ok(Done::Show("Why".into(), names.join(", "))));
+        assert!(!screen(&a).contains("batch/q899"));
+        for _ in 0..500 {
+            press(&mut a, KeyCode::PageDown);
+        }
+        assert!(screen(&a).contains("batch/q899"));
+        press(&mut a, KeyCode::Up);
+        assert!(!screen(&a).contains("batch/q899"), "one line up shows");
+    }
+
+    #[test]
+    fn wrap_breaks_after_spaces_and_inside_long_words() {
+        let text = |t: &str, w| -> Vec<String> {
+            wrap(t, w)
+                .iter()
+                .map(|l| l.to_string().trim_end().to_owned())
+                .collect()
+        };
+        assert_eq!(text("one two three\n\nx", 7), ["one two", "three", "", "x"]);
+        assert_eq!(text("abcdefgh ij", 3), ["abc", "def", "gh", "ij"]);
+        assert_eq!(text("日本語", 4), ["日本", "語"]);
+        assert_eq!(text("ab", 0), ["a", "b"]);
+    }
+
+    #[test]
+    fn help_is_whole_on_an_80_by_24_terminal() {
+        let mut a = app();
+        press(&mut a, KeyCode::Char('?'));
+        let out = screen_of(&a, 80, 24);
+        for line in HELP.lines() {
+            assert!(out.contains(line), "{line:?} in\n{out}");
+        }
+    }
+
+    #[test]
+    fn the_error_and_the_answer_stay_on_a_short_terminal() {
+        let mut a = app();
+        a.update(Err("no answer".into()));
+        a.note = Some(("released L1-1".into(), false));
+        let out = screen_of(&a, 60, 5);
+        assert!(
+            out.contains("stale since") && out.contains("no answer"),
+            "{out}"
+        );
+        assert!(out.contains("released L1-1"), "{out}");
+        for (w, h) in [(1, 1), (2, 2), (1, 9), (9, 1), (300, 3), (1000, 9)] {
+            for code in ['w', 'q', 'r', 'n', 'h', '?'] {
+                press(&mut a, KeyCode::Char(code));
+                screen_of(&a, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_answer_keeps_what_is_open() {
+        let mut a = app();
+        a.note = Some(("sent; waiting for gpuq".into(), false));
+        press(&mut a, KeyCode::Char('h'));
+        a.done(Ok(Done::Show("Processes".into(), "none".into())));
+        assert!(matches!(a.popup, Some(Popup::Hold { .. })));
+        assert!(a.note.is_none());
+        // Ctrl-H is not a letter.
+        a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(matches!(&a.popup, Some(Popup::Hold { buf }) if buf == HOLD_DEFAULT));
+    }
+
+    #[test]
+    fn any_interval_is_a_time() {
+        assert_eq!(refresh(0.0), Duration::from_millis(200));
+        assert_eq!(refresh(2.0), Duration::from_secs(2));
+        assert_eq!(refresh(f64::NAN), Duration::from_secs(1));
+        assert_eq!(refresh(f64::INFINITY), Duration::from_secs(86_400));
     }
 }
