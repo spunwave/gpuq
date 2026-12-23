@@ -7,32 +7,62 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+One command installs gpuq and starts it, and `gpuq top` shows it live in the terminal.
+
 ### Added
 
-- `gpuq top`: the status live in the terminal (cards' VRAM, leases, queue, holds, queue
-  waits, recent events), with keys to explain a row, end a lease or drop a queued job, hold
-  the card until released, list the processes with VRAM and reload the config.
 - `gpuq setup` writes a config, installs and starts the systemd service and checks that you can
-  run jobs: for you alone, or as root for every user. `--dry-run`, `--remove` and `--purge`.
-- `install.sh` runs it, so one command goes from nothing to a running gpuq. It also installs the
-  man pages and completions, and has `--uninstall`, `--no-setup` and `--yes`.
-- Release packages also under names without the version (`gpuq-amd64.deb`, `gpuq-x86_64.rpm`).
-- [docs/install.md](docs/install.md): every way to install, upgrade and uninstall.
+  run jobs: for you alone, or as root for every user. `--dry-run` only says what it would
+  change; `--remove` undoes it, and `--purge` also deletes the config and the state.
+- `install.sh` runs it, so one command goes from nothing to a running gpuq, and the same command
+  upgrades it. It also installs the man pages and completions, and has `--uninstall`,
+  `--no-setup` and `--yes`.
+- `gpuq top`: the status live in the terminal (each card's VRAM, leases, queue, holds, queue
+  waits, recent events), with keys to explain a row, end a lease or drop a queued job, hold
+  the card until released, list the processes with VRAM and reload the config. `?` lists the
+  keys.
+- Release packages also under names without the version (`gpuq-amd64.deb`, `gpuq-x86_64.rpm`,
+  and `arm64`, `aarch64`), so a link to the latest one stays the same.
+- [An install guide](https://github.com/spunwave/gpuq/blob/main/docs/install.md): every way to
+  install, upgrade and uninstall.
 
 ### Changed
 
-- "gpuq is not running" is followed by the command to run next, and a refused token by what to
-  do about it.
+- "gpuq is not running" and a missing config are followed by the command to run next, and a
+  refused token by what to do about it.
 - `install.sh` as root installs for the whole machine, and `--system` also sets up the service;
-  `--no-setup` only copies the files. `--bindir` copies only the binary, as before.
+  `--no-setup` only copies the files. `--bindir` copies only the binary, as before. It stops
+  when gpuq is already installed as a package.
 - The `.deb` no longer ships `/etc/gpuq/config.toml`; `gpuq setup` writes it. An existing one
   stays.
+- Upgrading the `.deb` or `.rpm` restarts the system service if it runs, and removing the package
+  stops it. Before, the old daemon kept running in both cases.
 
 ### Fixed
 
-- Removing the `.deb` or `.rpm` left the daemon running, and upgrading left the old one running.
 - `install.sh` works where `/tmp` is mounted `noexec`, and an upgrade that fails halfway keeps
   the old binary.
+- The Docker Compose example sets `[api] token_file`, without which only root and the `gpuq`
+  user could run jobs.
+
+### Upgrading from 0.5.0
+
+Your config works as it is, and the HTTP API and the existing commands are the same. Running
+`gpuq run` jobs keep their lease through the upgrade. Look at these before you start:
+
+- Jobs still waiting in the queue stop with an error when the service restarts, which package
+  upgrades and `install.sh` now do. Upgrade while the queue is empty, or start them again.
+- If you started `gpuq daemon` by hand, `install.sh` replaces the binary but does not touch that
+  daemon, and ends with an error. Stop the daemon, then run `gpuq setup`.
+- If you use a systemd user service with the `.deb` or `.rpm`, run `gpuq setup` after the
+  upgrade: packages only restart the system service.
+- Scripts that install gpuq on new machines: after installing the `.deb`, run `gpuq setup` or
+  write `/etc/gpuq/config.toml` before starting the service. Add `--no-setup` to `install.sh`
+  to get only the files and no service.
+
+From 0.4.1 or older, read the upgrade notes of 0.5.0 too.
 
 ## [0.5.0] - 2026-12-18
 
@@ -297,7 +327,8 @@ the upgrade (they have no resume token): restart the daemon while no `gpuq run` 
 - Control API and the `daemon`, `check-config`, `status`, `run` and `hold` commands.
 - Static musl binaries, `.deb` and `.rpm` packages, and a PKGBUILD.
 
-[Unreleased]: https://github.com/spunwave/gpuq/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/spunwave/gpuq/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/spunwave/gpuq/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/spunwave/gpuq/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/spunwave/gpuq/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/spunwave/gpuq/compare/v0.3.1...v0.4.0

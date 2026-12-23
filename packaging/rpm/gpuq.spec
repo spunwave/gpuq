@@ -8,11 +8,11 @@
 %global _lto_cflags %{nil}
 
 Name:           gpuq
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        GPU scheduler for Linux
 # gpuq is GPL-3.0-or-later; the rest covers the vendored crates linked into the binary.
-License:        GPL-3.0-or-later AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND MIT AND Unicode-3.0 AND (Apache-2.0 OR BSL-1.0) AND (Apache-2.0 OR MIT) AND (Apache-2.0 OR ISC OR MIT) AND (MIT OR Unlicense)
+License:        GPL-3.0-or-later AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSL-1.0) AND (Apache-2.0 OR MIT) AND (Apache-2.0 OR ISC OR MIT) AND (MIT OR Unlicense)
 URL:            https://github.com/spunwave/gpuq
 Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 Source1:        %{url}/releases/download/v%{version}/%{name}-%{version}-vendor.tar.xz
@@ -43,6 +43,8 @@ unload models from LLM servers.
 
 %prep
 %autosetup -n %{name}-%{version} -a 1
+# Some crates ship executable sources; rpm takes their first line, #![...], for a bad shebang.
+find vendor -name '*.rs' -exec chmod -x {} +
 cat packaging/vendor-config.toml >> .cargo/config.toml
 
 %build
@@ -117,6 +119,10 @@ cargo test --offline --locked %{?_smp_mflags}
 %{_datadir}/fish/vendor_completions.d/%{name}.fish
 
 %changelog
+* Wed Dec 23 2026 spunwave <contact@spunwave.com> - 0.6.0-1
+- gpuq setup writes a config, starts the service and checks that you can run jobs
+- gpuq top shows the status live in the terminal
+
 * Fri Dec 18 2026 spunwave <contact@spunwave.com> - 0.5.0-1
 - The control API needs a token for changes; [api] token_file shares it by group
 - Lease resume needs the resume token of the grant
