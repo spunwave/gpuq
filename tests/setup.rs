@@ -320,7 +320,7 @@ fn install_script_installs_upgrades_and_uninstalls() {
 }
 
 #[test]
-fn install_script_refuses_a_bad_checksum_and_can_copy_only_the_binary() {
+fn install_script_copies_only_the_binary_and_refuses_sudo_and_a_bad_checksum() {
     let Some(h) = Home::new() else { return };
     h.release();
     let Some((ok, out)) = h.install_sh(&["--bindir", h.path("only").to_str().unwrap()]) else {
@@ -329,6 +329,19 @@ fn install_script_refuses_a_bad_checksum_and_can_copy_only_the_binary() {
     assert!(ok, "{out}");
     assert!(h.path("only/gpuq").exists());
     assert!(!h.path(".local").exists() && !h.path("systemctl.log").exists());
+
+    // An install for one user never turns to sudo.
+    script(
+        &h.path("fake/sudo"),
+        "#!/bin/sh\ntouch \"$HOME/sudo-was-called\"\nexit 1\n",
+    );
+    let bin = h.path(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let (ok, out) = h.install_sh(&[]).unwrap();
+    assert!(!ok && out.contains("you cannot write to"), "{out}");
+    assert!(!h.path("sudo-was-called").exists(), "{out}");
+    fs::remove_dir_all(h.path(".local")).unwrap();
 
     let sums = h.path("release/SHA256SUMS");
     let text = fs::read_to_string(&sums).unwrap();

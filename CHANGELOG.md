@@ -28,6 +28,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Removing the `.deb` or `.rpm` left the daemon running, and upgrading left the old one running.
+- `install.sh` works where `/tmp` is mounted `noexec`, and an upgrade that fails halfway keeps
+  the old binary.
 
 ## [0.5.0] - 2026-12-18
 

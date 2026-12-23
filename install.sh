@@ -95,6 +95,9 @@ need_root() {
     dir=$bindir
     while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
     if [ -n "$system" ] || [ ! -w "$dir" ]; then
+        # An install for one user stays without root: sudo would set up the whole machine.
+        [ -n "$system" ] || [ -z "$prefix" ] ||
+            die "you cannot write to $dir. Make it yours, or use --system to install for every user"
         command -v sudo >/dev/null || die "this needs root and sudo is missing; run it as root"
         sudo=sudo
     fi
@@ -175,10 +178,11 @@ install_gpuq() {
 
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
     from=$tmp/$name
-    [ -x "$from/gpuq" ] || die "the tarball has no gpuq binary"
-    # Releases up to 0.5.0 have no `gpuq setup`.
+    [ -f "$from/gpuq" ] || die "the tarball has no gpuq binary"
+    # Releases up to 0.5.0 have no `gpuq setup`. Not asked of the binary itself: nothing can run
+    # from a /tmp mounted noexec.
     has_setup=
-    if "$from/gpuq" setup --help >/dev/null 2>&1; then has_setup=1; fi
+    if [ -f "$from/man/gpuq-setup.1" ]; then has_setup=1; fi
 
     need_root
     if [ -n "$sudo" ]; then
@@ -194,7 +198,12 @@ install_gpuq() {
     fi
 
     $sudo mkdir -p "$bindir"
-    $sudo install -m 0755 "$from/gpuq" "$bindir/gpuq"
+    # Renamed into place, so that an upgrade that fails halfway leaves the old one.
+    $sudo install -m 0755 "$from/gpuq" "$bindir/gpuq.new" || {
+        $sudo rm -f "${bindir:?}/gpuq.new"
+        die "could not write to $bindir"
+    }
+    $sudo mv -f "$bindir/gpuq.new" "$bindir/gpuq"
     if [ -n "$prefix" ]; then
         $sudo mkdir -p "$prefix/share/man/man1"
         $sudo install -m 0644 "$from"/man/*.1 "$prefix/share/man/man1/"
@@ -243,7 +252,7 @@ uninstall_gpuq() {
     need_root
     if [ -n "$sudo" ]; then
         echo "With sudo, this will stop gpuq.service and remove it, $bindir/gpuq, its man pages"
-        echo "and its completions${purge:+, then /etc/gpuq/config.toml, /var/lib/gpuq and the gpuq user}."
+        echo "and its completions${purge:+, then /etc/gpuq/config.toml, /var/lib/gpuq and the gpuq user and group}."
         confirm
     fi
     if "$bindir/gpuq" setup --help >/dev/null 2>&1; then

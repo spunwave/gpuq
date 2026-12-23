@@ -457,8 +457,13 @@ fn remove(scope: Scope, purge: bool, dry_run: bool) -> Result<(), String> {
             }));
         }
         if scope == Scope::System && User::from_name(GROUP).ok().flatten().is_some() {
-            steps.push(step("delete the gpuq system user", || {
-                run("userdel", &[GROUP])
+            steps.push(step("delete the gpuq system user and group", || {
+                run("userdel", &[GROUP])?;
+                // userdel keeps a group that has other members.
+                match Group::from_name(GROUP) {
+                    Ok(Some(_)) => run("groupdel", &[GROUP]),
+                    _ => Ok(()),
+                }
             }));
         }
     }

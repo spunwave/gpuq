@@ -48,7 +48,7 @@ sudo usermod -aG gpuq alice
 - Upgrade: run the same command again. Running jobs keep their leases; jobs still in the queue
   stop with an error and have to be started again.
 - Uninstall: `sh -s -- --system --uninstall`, with `--purge` to delete the config, the state and
-  the `gpuq` user too.
+  the `gpuq` user and group too.
 
 As root the script always does this, `--system` or not.
 
