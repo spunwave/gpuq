@@ -9,16 +9,18 @@
 
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "gpuq";
-  version = "0.4.1";
+  version = "0.6.0";
 
   src = fetchFromGitHub {
     owner = "spunwave";
     repo = "gpuq";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-VbiAO1BDgvwS+bjxCrWxPjRXNwWL2YLtUgtuDagybWM=";
+    # Fill in after the v0.6.0 tag exists (packaging/README.md, release checklist step 3).
+    hash = lib.fakeHash;
   };
 
-  cargoHash = "sha256-4uTztYRFR1bD4fNCMgJXo32U1oLGAlsOw9A1mkvD3OQ=";
+  # Fill in after the v0.6.0 tag exists.
+  cargoHash = lib.fakeHash;
 
   nativeBuildInputs = [ installShellFiles ];
 
