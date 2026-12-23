@@ -8,7 +8,7 @@ use clap::Subcommand;
 use serde_json::{json, Value};
 
 use super::client::{self, ClientError};
-use super::{say, EX_UNAVAILABLE};
+use super::{not_running, say};
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -53,10 +53,7 @@ pub async fn desktop(addr: &str, action: Option<Action>) -> ExitCode {
 
 fn fail(addr: &str, e: ClientError) -> ExitCode {
     match e {
-        ClientError::Down(_) => {
-            say(&format!("gpuq is not running ({addr})"));
-            ExitCode::from(EX_UNAVAILABLE)
-        }
+        ClientError::Down(_) => not_running(addr),
         e => {
             say(&e.to_string());
             ExitCode::FAILURE

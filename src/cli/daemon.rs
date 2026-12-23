@@ -118,20 +118,11 @@ pub fn check_config(path: Option<PathBuf>, strict: bool) -> ExitCode {
     }
     let multi = specs.len() > 1;
     let mut failed = false;
-    for c in specs {
-        let reading = match make_probe(&probe_options(&c)) {
-            Ok(probe) => block_on_value(async move {
-                let device = probe.device();
-                (device, probe.read().await.map_err(|e| e.to_string()))
-            })
-            .map_err(|e| e.to_string())
-            .and_then(|(device, r)| r.map(|r| (device, r))),
-            Err(e) => Err(e.to_string()),
-        };
+    for (name, reading) in read_cards(specs) {
         match reading {
             Ok((device, r)) if multi => println!(
-                "probe {}: {device}, {} / {} MiB used",
-                c.name, r.used_mib, r.total_mib
+                "probe {name}: {device}, {} / {} MiB used",
+                r.used_mib, r.total_mib
             ),
             Ok((device, r)) => {
                 println!("probe: {device}, {} / {} MiB used", r.used_mib, r.total_mib)
@@ -139,7 +130,7 @@ pub fn check_config(path: Option<PathBuf>, strict: bool) -> ExitCode {
             Err(e) => {
                 failed = true;
                 if multi {
-                    eprintln!("gpuq: warning: card {}: VRAM probe failed: {e}", c.name);
+                    eprintln!("gpuq: warning: card {name}: VRAM probe failed: {e}");
                 } else {
                     eprintln!("gpuq: warning: VRAM probe failed: {e}");
                 }
@@ -153,7 +144,29 @@ pub fn check_config(path: Option<PathBuf>, strict: bool) -> ExitCode {
     }
 }
 
-fn block_on_value<T: Send + 'static>(
+/// What a card's probe says: the device and its VRAM, or why it cannot be read.
+pub(super) type CardReading = Result<(String, crate::probe::VramReading), String>;
+
+/// One reading of every card, by name.
+pub(super) fn read_cards(specs: Vec<CardSpec>) -> Vec<(String, CardReading)> {
+    specs
+        .into_iter()
+        .map(|c| {
+            let reading = match make_probe(&probe_options(&c)) {
+                Ok(probe) => block_on_value(async move {
+                    let device = probe.device();
+                    (device, probe.read().await.map_err(|e| e.to_string()))
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|(device, r)| r.map(|r| (device, r))),
+                Err(e) => Err(e.to_string()),
+            };
+            (c.name, reading)
+        })
+        .collect()
+}
+
+pub(super) fn block_on_value<T: Send + 'static>(
     fut: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<T, std::io::Error> {
     tokio::runtime::Builder::new_current_thread()
@@ -339,6 +352,11 @@ pub fn run_daemon(path: Option<PathBuf>, verbose: bool) -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             report_config_error(&e);
+            if path.is_some_and(|p| !p.exists()) {
+                say(
+                    "`gpuq setup` writes a config and starts the service (as root: for every user)",
+                );
+            }
             return ExitCode::FAILURE;
         }
     };

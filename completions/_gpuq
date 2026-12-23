@@ -29,7 +29,18 @@ _gpuq() {
         (( CURRENT += 1 ))
         curcontext="${curcontext%:*:*}:gpuq-command-$line[1]:"
         case $line[1] in
-            (daemon)
+            (setup)
+_arguments "${_arguments_options[@]}" : \
+'--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
+'--system[Set gpuq up for every user of this machine (needs root, and is what root gets)]' \
+'--dry-run[Say what would change, and change nothing]' \
+'--remove[Stop the service and remove it. The config and the state stay]' \
+'--purge[With --remove\: delete the config and the state too]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(daemon)
 _arguments "${_arguments_options[@]}" : \
 '-c+[Config file (default\: search the usual places)]:CONFIG:_files' \
 '--config=[Config file (default\: search the usual places)]:CONFIG:_files' \
@@ -228,7 +239,11 @@ _arguments "${_arguments_options[@]}" : \
         (( CURRENT += 1 ))
         curcontext="${curcontext%:*:*}:gpuq-help-command-$line[1]:"
         case $line[1] in
-            (daemon)
+            (setup)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(daemon)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -316,6 +331,7 @@ esac
 (( $+functions[_gpuq_commands] )) ||
 _gpuq_commands() {
     local commands; commands=(
+'setup:Set gpuq up\: write a config, start the service, check that you can run jobs. For you alone, or as root for every user of the machine. Safe to run again, also after an upgrade' \
 'daemon:Run the daemon' \
 'check-config:Load and validate the config, then exit' \
 'status:Show the arbiter state, leases and queue' \
@@ -400,6 +416,7 @@ _gpuq__desktop__status_commands() {
 (( $+functions[_gpuq__help_commands] )) ||
 _gpuq__help_commands() {
     local commands; commands=(
+'setup:Set gpuq up\: write a config, start the service, check that you can run jobs. For you alone, or as root for every user of the machine. Safe to run again, also after an upgrade' \
 'daemon:Run the daemon' \
 'check-config:Load and validate the config, then exit' \
 'status:Show the arbiter state, leases and queue' \
@@ -485,6 +502,11 @@ _gpuq__help__scan-drm_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq help scan-drm commands' commands "$@"
 }
+(( $+functions[_gpuq__help__setup_commands] )) ||
+_gpuq__help__setup_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq help setup commands' commands "$@"
+}
 (( $+functions[_gpuq__help__status_commands] )) ||
 _gpuq__help__status_commands() {
     local commands; commands=()
@@ -529,6 +551,11 @@ _gpuq__run_commands() {
 _gpuq__scan-drm_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq scan-drm commands' commands "$@"
+}
+(( $+functions[_gpuq__setup_commands] )) ||
+_gpuq__setup_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq setup commands' commands "$@"
 }
 (( $+functions[_gpuq__status_commands] )) ||
 _gpuq__status_commands() {

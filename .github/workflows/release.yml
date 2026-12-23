@@ -108,6 +108,13 @@ jobs:
           path: dist
           pattern: dist-*
           merge-multiple: true
+      - name: Package names without the version
+        # So that releases/latest/download/<name> always works.
+        working-directory: dist
+        run: |
+          set -eux
+          for arch in amd64 arm64; do cp gpuq_*_$arch.deb gpuq-$arch.deb; done
+          for arch in x86_64 aarch64; do cp gpuq-*-1.$arch.rpm gpuq-$arch.rpm; done
       - name: Checksums
         working-directory: dist
         run: sha256sum * > SHA256SUMS && cat SHA256SUMS

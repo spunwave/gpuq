@@ -70,13 +70,11 @@ extended-description = """\
 gpuq decides who owns the GPU: an LLM server behind an HTTP gate, or leased jobs, \
 with priority classes, idle timers and leases tied to their connection."""
 maintainer-scripts = "packaging/deb/"
-conf-files = ["/etc/gpuq/config.toml"]
 assets = [
     ["target/release/gpuq", "usr/bin/gpuq", "755"],
     ["packaging/systemd/gpuq.service", "usr/lib/systemd/system/gpuq.service", "644"],
     ["packaging/systemd/gpuq.user.service", "usr/lib/systemd/user/gpuq.service", "644"],
     ["packaging/systemd/gpuq.sysusers", "usr/lib/sysusers.d/gpuq.conf", "644"],
-    ["examples/gpuq.toml", "etc/gpuq/config.toml", "644"],
     ["examples/*", "usr/share/doc/gpuq/examples/", "644"],
     ["man/*.1", "usr/share/man/man1/", "644"],
     ["completions/gpuq.bash", "usr/share/bash-completion/completions/gpuq", "644"],
@@ -104,4 +102,21 @@ assets = [
     { source = "docs/*.md", dest = "/usr/share/doc/gpuq/docs/", mode = "644", doc = true },
     { source = "LICENSE", dest = "/usr/share/licenses/gpuq/LICENSE", mode = "644", doc = true },
 ]
-post_install_script = "command -v systemd-sysusers >/dev/null 2>&1 && systemd-sysusers gpuq.conf || true"
+post_install_script = '''
+command -v systemd-sysusers >/dev/null 2>&1 && systemd-sysusers gpuq.conf || true
+[ -d /run/systemd/system ] && systemctl daemon-reload || true
+if [ "$1" = 1 ]; then
+    echo "gpuq is installed. To start it for every user of this machine: sudo gpuq setup"
+    echo "or only for you, without root: gpuq setup"
+elif [ -d /run/systemd/system ]; then
+    systemctl try-restart gpuq.service || true
+fi
+'''
+pre_uninstall_script = '''
+if [ "$1" = 0 ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now gpuq.service || true
+fi
+'''
+post_uninstall_script = '''
+[ -d /run/systemd/system ] && systemctl daemon-reload || true
+'''

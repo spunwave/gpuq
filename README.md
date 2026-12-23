@@ -35,22 +35,27 @@ It is for a home server where Ollama, ComfyUI and Whisper share one card, a gami
 whose card also runs local AI, or a lab machine where several people run jobs on the same
 GPUs.
 
-## Quick start
+## Install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh
-mkdir -p ~/.config/gpuq
-printf '[llm]\nbackend = "none"\n' > ~/.config/gpuq/config.toml
-gpuq check-config        # lists the GPUs gpuq found
-gpuq daemon
 ```
 
-In another terminal:
+This installs gpuq for you, without root, and starts it as a service. Then:
 
 ```sh
-gpuq run --class batch --vram 8G -- blender -b scene.blend -a
-gpuq status              # the lease, the queue and each card's VRAM
+gpuq status                              # the lease, the queue and each card's VRAM
+gpuq run --vram 8G -- blender -b scene.blend -a
 ```
+
+Several people use the machine? Then one gpuq for all of them:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh -s -- --system
+```
+
+To upgrade, run the same command again. Packages for Debian, Ubuntu, Fedora and openSUSE, Arch,
+Nix, building from source, uninstalling: [docs/install.md](docs/install.md).
 
 A second `gpuq run` that does not fit next to the first waits in the queue until the card has
 room. To put Ollama, ComfyUI or another server behind gpuq, see
@@ -98,31 +103,10 @@ How the scheduler works inside: [docs/how-it-works.md](docs/how-it-works.md).
 Example configurations are in [examples/](examples/), including a Docker Compose stack of
 Ollama, Open WebUI and ComfyUI ([examples/compose](examples/compose/)).
 
-## Installation
-
-Static binaries for x86_64 and aarch64, and `.deb` and `.rpm` packages, are available on the
-[releases page](https://github.com/spunwave/gpuq/releases/latest). `install.sh` downloads the
-binary for your machine, checks it against the release's `SHA256SUMS` and installs it to
-`~/.local/bin`, or to `/usr/local/bin` with `--system`:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh
-```
-
-Building from source requires Rust 1.80 or later:
-
-```sh
-cargo install gpuq
-```
-
-Each release also has a `gpuq-<version>-vendor.tar.xz` with the dependencies, for builds
-without network access. Recipes for the AUR, Fedora and openSUSE, Ubuntu and Nix are in
-[packaging/](packaging/README.md). Man pages are in [man/](man) and shell completions in
-[completions/](completions).
-
 ## Usage
 
-Minimal system configuration, `/etc/gpuq/config.toml`:
+The config is `~/.config/gpuq/config.toml`, or `/etc/gpuq/config.toml` for the whole machine.
+`gpuq setup` writes one with no LLM server behind gpuq:
 
 ```toml
 [llm]
@@ -131,17 +115,8 @@ backend = "none"
 
 gpuq detects the GPUs itself. To leave one out, for example the CPU's integrated GPU, add
 `exclude = ["0000:15:00.0"]` (its PCI address, shown by `gpuq check-config`) or
-`skip_integrated = true` to a `[gpu]` table.
-
-Start the daemon as a service:
-
-```sh
-gpuq check-config
-sudo systemctl enable --now gpuq
-```
-
-The packages ship a systemd unit; with `cargo install`, copy it from
-[packaging/systemd](packaging/systemd).
+`skip_integrated = true` to a `[gpu]` table. Restart the service after a change:
+`systemctl --user restart gpuq`, or `sudo systemctl restart gpuq`.
 
 Run a job:
 
@@ -165,6 +140,7 @@ gpuq reload          re-read the config without a restart (also on SIGHUP)
 gpuq hold            hold the GPU until interrupted
 gpuq hold -- CMD     run CMD and hold the GPU exactly as long as it lives
 gpuq hold --until-release --owner NAME / gpuq release --owner NAME   a toggle
+gpuq setup           write a config, start the service, check access; again after an upgrade
 gpuq check-config    validate the configuration and read the GPUs
 gpuq daemon          run the scheduler
 gpuq desktop         see "The desktop" below
@@ -197,6 +173,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 
 ## Documentation
 
+- [Installing](docs/install.md)
 - [How it works](docs/how-it-works.md)
 - [Integrations](docs/integrations.md)
 - [Configuration reference](docs/config.md)

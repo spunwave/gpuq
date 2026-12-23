@@ -36,12 +36,11 @@ override_dh_auto_install:
 	install -Dm644 packaging/systemd/gpuq.service debian/gpuq/usr/lib/systemd/system/gpuq.service
 	install -Dm644 packaging/systemd/gpuq.user.service debian/gpuq/usr/lib/systemd/user/gpuq.service
 	install -Dm644 packaging/systemd/gpuq.sysusers debian/gpuq/usr/lib/sysusers.d/gpuq.conf
-	install -Dm644 examples/gpuq.toml debian/gpuq/etc/gpuq/config.toml
 	install -Dm644 completions/gpuq.bash debian/gpuq/usr/share/bash-completion/completions/gpuq
 	install -Dm644 completions/_gpuq debian/gpuq/usr/share/zsh/vendor-completions/_gpuq
 	install -Dm644 completions/gpuq.fish debian/gpuq/usr/share/fish/vendor_completions.d/gpuq.fish
 
-# The unit is installed but not enabled: the configuration has to be written first.
+# The unit is installed but not enabled: `gpuq setup` writes the configuration and starts it.
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start
 
