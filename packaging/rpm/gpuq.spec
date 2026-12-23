@@ -43,6 +43,8 @@ unload models from LLM servers.
 
 %prep
 %autosetup -n %{name}-%{version} -a 1
+# Some crates ship executable sources; rpm takes their first line, #![...], for a bad shebang.
+find vendor -name '*.rs' -exec chmod -x {} +
 cat packaging/vendor-config.toml >> .cargo/config.toml
 
 %build
@@ -120,7 +122,6 @@ cargo test --offline --locked %{?_smp_mflags}
 * Wed Dec 23 2026 spunwave <contact@spunwave.com> - 0.6.0-1
 - gpuq setup writes a config, starts the service and checks that you can run jobs
 - gpuq top shows the status live in the terminal
-- The service is stopped on removal and restarted on upgrade
 
 * Fri Dec 18 2026 spunwave <contact@spunwave.com> - 0.5.0-1
 - The control API needs a token for changes; [api] token_file shares it by group
