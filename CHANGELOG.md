@@ -9,6 +9,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `gpuq top`: the status live in the terminal (cards' VRAM, leases, queue, holds, queue
+  waits, recent events), with keys to explain a row, end a lease or drop a queued job, hold
+  the card until released, list the processes with VRAM and reload the config.
 - `gpuq setup` writes a config, installs and starts the systemd service and checks that you can
   run jobs: for you alone, or as root for every user. `--dry-run`, `--remove` and `--purge`.
 - `install.sh` runs it, so one command goes from nothing to a running gpuq. It also installs the
