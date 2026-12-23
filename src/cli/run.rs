@@ -15,7 +15,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{signal, Signal as SigStream, SignalKind};
 
 use super::client::{ClientError, Event, Grant, LeaseStream};
-use super::{parse_vram, say, vram_mib_json, EX_UNAVAILABLE};
+use super::{not_running, parse_vram, say, vram_mib_json};
 
 /// How often a lost lease connection is retried.
 const READOPT_EVERY: Duration = Duration::from_secs(2);
@@ -125,10 +125,7 @@ enum Fail {
 impl Fail {
     fn exit(self, addr: &str) -> ExitCode {
         match self {
-            Fail::Down => {
-                say(&format!("gpuq is not running ({addr})"));
-                ExitCode::from(EX_UNAVAILABLE)
-            }
+            Fail::Down => not_running(addr),
             Fail::Msg(m) => {
                 say(&m);
                 ExitCode::FAILURE
@@ -688,10 +685,7 @@ async fn post_hold(addr: &str, body: &Value) -> Result<String, ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Err(ClientError::Down(_)) => {
-            say(&format!("gpuq is not running ({addr})"));
-            Err(ExitCode::from(EX_UNAVAILABLE))
-        }
+        Err(ClientError::Down(_)) => Err(not_running(addr)),
         Err(e) => {
             say(&e.to_string());
             Err(ExitCode::FAILURE)

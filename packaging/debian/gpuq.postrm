@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ]; then
+    # Written by `gpuq setup`, or by the packages up to 0.5.0.
+    rm -f /etc/gpuq/config.toml /etc/gpuq/config.example.toml
+    if [ -d /etc/gpuq ]; then
+        rmdir --ignore-fail-on-non-empty /etc/gpuq
+    fi
+    rm -rf /var/lib/gpuq
+fi
+
+#DEBHELPER#
+
+exit 0

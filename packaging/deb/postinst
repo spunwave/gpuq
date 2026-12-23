@@ -1,6 +1,18 @@
 #!/bin/sh
 set -e
-if [ "$1" = configure ] && command -v systemd-sysusers >/dev/null 2>&1; then
-    systemd-sysusers gpuq.conf || true
+if [ "$1" = configure ]; then
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers gpuq.conf || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+    if [ -z "$2" ]; then
+        echo "gpuq is installed. To start it for every user of this machine: sudo gpuq setup"
+        echo "or only for you, without root: gpuq setup"
+    elif [ -d /run/systemd/system ]; then
+        # An upgrade: only if it runs. Jobs keep their leases.
+        systemctl try-restart gpuq.service || true
+    fi
 fi
 exit 0

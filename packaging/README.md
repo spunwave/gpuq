@@ -12,9 +12,13 @@ published automatically except the GitHub release.
 | `systemd/`     | units and sysusers file, used by all     |
 | `deb/`         | maintainer script for the cargo-deb .deb |
 
-Every package installs the binary, the system and user units, the sysusers file, the
-default configuration as `/etc/gpuq/config.toml`, the man pages, the bash, zsh and fish
-completions, and the documentation.
+Every package installs the binary, the system and user units, the sysusers file, the man pages,
+the bash, zsh and fish completions, and the documentation. None starts gpuq: `gpuq setup` does,
+and writes the configuration.
+
+The `.deb` packages ship no `/etc/gpuq/config.toml`, because dpkg would ask about it on each
+upgrade after `gpuq setup` has written one. The others install `examples/gpuq.toml` there, and
+`sudo gpuq setup` replaces it as long as nobody changed it or enabled the service.
 
 ## Release assets
 
@@ -25,6 +29,8 @@ The release workflow (`.github/workflows/release.yml`) runs on `v*` tags and att
 - `.deb` and `.rpm` packages built from the static binaries (cargo-deb, cargo-generate-rpm)
 - `gpuq-<version>-vendor.tar.xz`: output of `cargo vendor`, a `vendor/` directory
 - `gpuq-<version>-vendor-config.toml`: the Cargo configuration that points at `vendor/`
+- `gpuq-amd64.deb`, `gpuq-x86_64.rpm` and the ARM equivalents: the same packages without the
+  version in the name, for `releases/latest/download/` links
 - `SHA256SUMS`
 
 To build without network access from the source tarball:

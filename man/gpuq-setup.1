@@ -1,0 +1,38 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH gpuq-setup 1  "gpuq 0.5.0" 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+gpuq\-setup \- Set gpuq up: write a config, start the service, check that you can run jobs. For you alone, or as root for every user of the machine. Safe to run again, also after an upgrade
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH SYNOPSIS
+\fBgpuq setup\fR [\fB\-\-api\fR] [\fB\-\-system\fR] [\fB\-\-dry\-run\fR] [\fB\-\-remove\fR] [\fB\-\-purge\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Set gpuq up: write a config, start the service, check that you can run jobs. For you alone, or as root for every user of the machine. Safe to run again, also after an upgrade
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-api\fR \fI<HOST:PORT>\fR
+Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)
+.TP
+\fB\-\-system\fR
+Set gpuq up for every user of this machine (needs root, and is what root gets)
+.TP
+\fB\-\-dry\-run\fR
+Say what would change, and change nothing
+.TP
+\fB\-\-remove\fR
+Stop the service and remove it. The config and the state stay
+.TP
+\fB\-\-purge\fR
+With \-\-remove: delete the config and the state too
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SEE ALSO
+\fBgpuq\fR(1)

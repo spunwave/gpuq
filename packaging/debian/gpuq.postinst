@@ -4,6 +4,10 @@ set -e
 if [ "$1" = configure ] && command -v systemd-sysusers >/dev/null 2>&1; then
     systemd-sysusers gpuq.conf || true
 fi
+if [ "$1" = configure ] && [ -z "$2" ]; then
+    echo "gpuq is installed. To start it for every user of this machine: sudo gpuq setup"
+    echo "or only for you, without root: gpuq setup"
+fi
 
 #DEBHELPER#
 

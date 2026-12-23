@@ -20,16 +20,16 @@ gpuq runs on the host, where it can see the card and run `docker start` and `doc
 
 ## Setup
 
-1. Install gpuq on the host (`install.sh` in the repository root, or a package).
-2. `cp gpuq.toml /etc/gpuq/config.toml`. If gpuq runs as the `gpuq` user of the packaged unit,
-   give it the docker group: `systemctl edit gpuq`, then
+1. Install gpuq on the host for every user ([docs/install.md](../../docs/install.md)).
+2. `sudo cp gpuq.toml /etc/gpuq/config.toml`. Give the `gpuq` user the docker group:
+   `sudo systemctl edit gpuq`, then
    ```
    [Service]
    SupplementaryGroups=video render docker
    ```
 3. `docker compose up -d`. The `comfyui` container may start once here; gpuq stops it when it
    starts.
-4. `gpuq check-config`, then `sudo systemctl enable --now gpuq`.
+4. `gpuq check-config`, then `sudo systemctl restart gpuq`.
 5. Open WebUI on http://HOST:3000, ComfyUI on http://HOST:8188. `gpuq status` shows who has
    the card.
 

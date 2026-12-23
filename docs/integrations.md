@@ -477,14 +477,16 @@ than the wait.
 
 ## Running gpuq: system unit or user unit
 
+`sudo gpuq setup` starts the system unit and `gpuq setup` the user unit ([install.md](install.md)).
+
 `packaging/systemd/gpuq.service` is the system unit. It runs as the `gpuq` user, in the `video`
 and `render` groups, with hardening on. Config in `/etc/gpuq/config.toml`. Use it for LLM
 backends, containers and system units.
 
 Clients need the API token to take a lease. A daemon running as another user (the `gpuq` user
-here) shares it through a group-readable file: set `[api] token_file =
-"/var/lib/gpuq/api-token"` and add the users to the `gpuq` group (`docs/config.md`, "Sharing
-the token"). With the user unit, the daemon's own user needs nothing.
+here) shares it through a group-readable file: `[api] token_file =
+"/var/lib/gpuq/api-token"`, which `sudo gpuq setup` puts in the config it writes. Add the users
+to the `gpuq` group (`docs/config.md`, "Sharing the token"). With the user unit, the daemon's own user needs nothing.
 
 `packaging/systemd/gpuq.user.service` is the user unit. It reads `~/.config/gpuq/config.toml`.
 Use it when gpuq must control `systemctl --user` services such as ComfyUI: only a user instance

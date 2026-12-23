@@ -7,6 +7,30 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `gpuq setup` writes a config, installs and starts the systemd service and checks that you can
+  run jobs: for you alone, or as root for every user. `--dry-run`, `--remove` and `--purge`.
+- `install.sh` runs it, so one command goes from nothing to a running gpuq. It also installs the
+  man pages and completions, and has `--uninstall`, `--no-setup` and `--yes`.
+- Release packages also under names without the version (`gpuq-amd64.deb`, `gpuq-x86_64.rpm`).
+- [docs/install.md](docs/install.md): every way to install, upgrade and uninstall.
+
+### Changed
+
+- "gpuq is not running" is followed by the command to run next, and a refused token by what to
+  do about it.
+- `install.sh` as root installs for the whole machine, and `--system` also sets up the service;
+  `--no-setup` only copies the files. `--bindir` copies only the binary, as before.
+- The `.deb` no longer ships `/etc/gpuq/config.toml`; `gpuq setup` writes it. An existing one
+  stays.
+
+### Fixed
+
+- Removing the `.deb` or `.rpm` left the daemon running, and upgrading left the old one running.
+- `install.sh` works where `/tmp` is mounted `noexec`, and an upgrade that fails halfway keeps
+  the old binary.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

@@ -83,6 +83,15 @@ pub struct Found {
 impl Found {
     /// One line on where the token came from, or why there is none, for a 401.
     pub fn hint(&self) -> String {
+        let unreadable: Vec<String> = self
+            .unreadable
+            .iter()
+            .map(|(p, e)| format!("cannot read {}: {e}", p.display()))
+            .collect();
+        #[cfg(unix)]
+        if let Some(next) = self.unreadable.iter().find_map(|(p, _)| group_hint(p)) {
+            return format!("{}. {next}", unreadable.join("; "));
+        }
         let mut text = match &self.token {
             Some((_, src)) => format!("the API token from {src} was refused"),
             None => format!(
@@ -90,11 +99,33 @@ impl Found {
                  can read"
             ),
         };
-        for (p, e) in &self.unreadable {
-            text.push_str(&format!("; cannot read {}: {e}", p.display()));
+        for u in unreadable {
+            text.push_str(&format!("; {u}"));
         }
         text
     }
+}
+
+/// How this user gets to read a token file that its group can read.
+#[cfg(unix)]
+fn group_hint(path: &Path) -> Option<String> {
+    use nix::unistd::{Gid, Group, Uid, User};
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.mode() & 0o040 == 0 {
+        return None;
+    }
+    let group = Group::from_gid(Gid::from_raw(meta.gid())).ok()??;
+    let user = User::from_uid(Uid::effective()).ok()??.name;
+    let name = &group.name;
+    Some(if group.mem.contains(&user) {
+        format!(
+            "You are in the {name} group, but not yet in this session: log out and in again, \
+             or run `newgrp {name}`"
+        )
+    } else {
+        format!("Run `sudo usermod -aG {name} {user}`, then log out and in again")
+    })
 }
 
 /// The token a client sends, from `api` (the config it found, if any) and the environment.

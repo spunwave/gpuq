@@ -7,6 +7,9 @@ host = "*"                           # Open WebUI reaches it from its container;
 port = 11434                         # 11434 and 8188 if the machine is on an open network
 backend = "http://127.0.0.1:11435"   # the ollama container
 
+[api]
+token_file = "/var/lib/gpuq/api-token"   # lets the gpuq group run jobs
+
 [llm]
 backend = "ollama"
 resident = "qwen3.8:27b"              # loaded when the card is idle; empty = load on demand

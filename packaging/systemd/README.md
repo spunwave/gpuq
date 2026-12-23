@@ -1,29 +1,25 @@
 # systemd units
 
-`gpuq.service` runs gpuq as the `gpuq` system user. The packages install it but do not
-enable it, because the configuration has to be written first:
+`gpuq setup` installs and starts these; [docs/install.md](../../docs/install.md) is the guide.
+
+- `gpuq.service` runs gpuq for the whole machine, as the `gpuq` system user from
+  `gpuq.sysusers`. `sudo gpuq setup` enables the packaged one, or writes
+  `/etc/systemd/system/gpuq.service` when there is none. Logs: `journalctl -u gpuq`.
+- `gpuq.user.service` runs gpuq for one user. `gpuq setup` writes it to
+  `~/.config/systemd/user/gpuq.service`. It can control `systemctl --user` services such as
+  ComfyUI. Logs: `journalctl --user -u gpuq`.
+
+A unit that `gpuq setup` wrote says so on its first line, and is replaced by the next run. Change
+it with `systemctl edit gpuq` (or `systemctl --user edit gpuq`), which keeps your part in a file
+of its own. A unit without that line is never changed.
+
+By hand, without `gpuq setup`:
 
 ```sh
-gpuq check-config
-sudo systemctl enable --now gpuq
-```
-
-Logs are in `journalctl -u gpuq`.
-
-`gpuq run` and the other commands that change something need the API token. For users other
-than `gpuq`, set `token_file = "/var/lib/gpuq/api-token"` under `[api]` in
-`/etc/gpuq/config.toml`, restart, and add them to the `gpuq` group: the daemon creates the file
-mode `0640`, readable by that group (`docs/config.md`, "Sharing the token").
-
-To control `systemctl --user` services such as ComfyUI, use `gpuq.user.service` instead
-(`systemctl --user enable --now gpuq`, with `loginctl enable-linger` so it runs without a
-login session).
-
-When installing with `cargo install`, copy the binary, the unit and the system user:
-
-```sh
-sudo install -m 755 ~/.cargo/bin/gpuq /usr/bin/gpuq
-sudo install -m 644 packaging/systemd/gpuq.service /etc/systemd/system/
-sudo install -m 644 packaging/systemd/gpuq.sysusers /usr/lib/sysusers.d/gpuq.conf
+sudo install -m 755 gpuq /usr/bin/gpuq
+sudo install -m 644 gpuq.service /etc/systemd/system/
+sudo install -m 644 gpuq.sysusers /usr/lib/sysusers.d/gpuq.conf
 sudo systemd-sysusers && sudo systemctl daemon-reload
+# write /etc/gpuq/config.toml, with [api] token_file (docs/config.md, "Sharing the token")
+sudo systemctl enable --now gpuq
 ```
