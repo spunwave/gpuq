@@ -5,12 +5,14 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HOST};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::task::AbortHandle;
+
+use crate::config::token;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -18,6 +20,8 @@ pub enum ClientError {
     Down(String),
     /// gpuq answered but said no.
     Refused(String),
+    /// gpuq will never re-adopt this lease: its resume id is unknown, expired or revoked.
+    ResumeGone(String),
     /// Anything else, e.g. the stream broke.
     Other(String),
 }
@@ -25,9 +29,10 @@ pub enum ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientError::Down(m) | ClientError::Refused(m) | ClientError::Other(m) => {
-                f.write_str(m)
-            }
+            ClientError::Down(m)
+            | ClientError::Refused(m)
+            | ClientError::ResumeGone(m)
+            | ClientError::Other(m) => f.write_str(m),
         }
     }
 }
@@ -36,6 +41,8 @@ impl std::fmt::Display for ClientError {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grant {
     pub id: String,
+    /// The secret that re-adopts the lease with `resume_id`; None from a gpuq that predates it.
+    pub resume_token: Option<String>,
     /// The yield signal gpuq is configured with (if it says).
     pub yield_signal: Option<String>,
     /// The card the lease is on (several joined with commas); None from a gpuq that predates
@@ -55,6 +62,8 @@ pub enum Event {
     Yield,
     /// Someone else released the lease (`gpuq release`).
     Revoked,
+    /// Refused after it was queued (a holder's `deny`, or VRAM no card can offer).
+    Denied(String),
     Unknown,
 }
 
@@ -114,16 +123,48 @@ fn error_text(status: StatusCode, body: &str) -> String {
     format!("gpuq refused the request ({status}): {msg}")
 }
 
+/// The API token to send, looked up like the daemon does (see [`crate::config::token`]),
+/// with the config from the default locations.
+fn token() -> token::Found {
+    let cfg = crate::config::Config::load(None).ok();
+    token::for_client(cfg.as_ref().map(|c| &c.api))
+}
+
+/// Add the token, if one is found; the lookup comes back for the 401 hint.
+fn add_auth(
+    mut req: Request<Full<Bytes>>,
+) -> Result<(Request<Full<Bytes>>, token::Found), ClientError> {
+    let found = token();
+    if let Some((t, src)) = &found.token {
+        let value = hyper::header::HeaderValue::from_str(&format!("Bearer {t}"))
+            .map_err(|e| ClientError::Other(format!("bad API token from {src}: {e}")))?;
+        req.headers_mut().insert(AUTHORIZATION, value);
+    }
+    Ok((req, found))
+}
+
+/// The refusal text, with where the token came from (or why there is none) on a 401.
+fn refused(status: StatusCode, body: &str, found: &token::Found) -> String {
+    let text = error_text(status, body);
+    if status == StatusCode::UNAUTHORIZED {
+        format!("{text} ({})", found.hint())
+    } else {
+        text
+    }
+}
+
 pub async fn get_json(addr: &str, path: &str) -> Result<Value, ClientError> {
     let req = Request::get(path)
         .header(HOST, addr)
         .body(Full::new(Bytes::new()))
         .map_err(|e| ClientError::Other(e.to_string()))?;
+    // Read-only routes need the token only when gpuq listens beyond loopback.
+    let (req, found) = add_auth(req)?;
     let resp = send(addr, req).await?;
     let status = resp.status;
     let text = read_all(resp).await;
     if status != StatusCode::OK {
-        return Err(ClientError::Refused(error_text(status, &text)));
+        return Err(ClientError::Refused(refused(status, &text, &found)));
     }
     serde_json::from_str(&text).map_err(|e| ClientError::Other(format!("bad reply: {e}")))
 }
@@ -139,12 +180,20 @@ pub async fn post_json(
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|e| ClientError::Other(e.to_string()))?;
+    let (req, found) = add_auth(req)?;
     let resp = send(addr, req).await?;
     let status = resp.status;
     let text = read_all(resp).await;
-    match serde_json::from_str(&text) {
-        Ok(v) => Ok((status, v)),
-        Err(_) => Err(ClientError::Refused(error_text(status, &text))),
+    match serde_json::from_str::<Value>(&text) {
+        Ok(mut v) => {
+            if status == StatusCode::UNAUTHORIZED {
+                if let Some(e) = v.get("error").and_then(Value::as_str) {
+                    v["error"] = Value::from(format!("{e} ({})", found.hint()));
+                }
+            }
+            Ok((status, v))
+        }
+        Err(_) => Err(ClientError::Refused(refused(status, &text, &found))),
     }
 }
 
@@ -161,11 +210,19 @@ impl LeaseStream {
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body.to_string())))
             .map_err(|e| ClientError::Other(e.to_string()))?;
+        let (req, found) = add_auth(req)?;
         let resp = send(addr, req).await?;
         if resp.status != StatusCode::OK {
             let status = resp.status;
             let text = read_all(resp).await;
-            return Err(ClientError::Refused(error_text(status, &text)));
+            let code = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_owned));
+            let msg = refused(status, &text, &found);
+            return Err(match code.as_deref() {
+                Some("resume_unknown" | "resume_revoked") => ClientError::ResumeGone(msg),
+                _ => ClientError::Refused(msg),
+            });
         }
         Ok(LeaseStream {
             resp,
@@ -209,9 +266,19 @@ fn parse_event(raw: &[u8]) -> Event {
         Some("ping") => Event::Ping,
         Some("yield") => Event::Yield,
         Some("revoked") => Event::Revoked,
+        Some("denied") => Event::Denied(
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("refused")
+                .to_owned(),
+        ),
         Some("granted") => match v.get("id").and_then(Value::as_str) {
             Some(id) => Event::Granted(Grant {
                 id: id.to_owned(),
+                resume_token: v
+                    .get("resume_token")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 yield_signal: v
                     .get("yield_signal")
                     .and_then(Value::as_str)

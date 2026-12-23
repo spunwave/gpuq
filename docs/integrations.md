@@ -481,6 +481,11 @@ than the wait.
 and `render` groups, with hardening on. Config in `/etc/gpuq/config.toml`. Use it for LLM
 backends, containers and system units.
 
+Clients need the API token to take a lease. A daemon running as another user (the `gpuq` user
+here) shares it through a group-readable file: set `[api] token_file =
+"/var/lib/gpuq/api-token"` and add the users to the `gpuq` group (`docs/config.md`, "Sharing
+the token"). With the user unit, the daemon's own user needs nothing.
+
 `packaging/systemd/gpuq.user.service` is the user unit. It reads `~/.config/gpuq/config.toml`.
 Use it when gpuq must control `systemctl --user` services such as ComfyUI: only a user instance
 can start and stop them.

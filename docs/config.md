@@ -29,15 +29,52 @@ The reverse proxy in front of the LLM server.
 ## [api]
 
 The control API used by the `gpuq` CLI and by lease clients (see `lease-api.md`). Keep it on
-loopback: anyone who can reach it can take the card.
+loopback. Every route but `/healthz` refuses a `Host` header that does not name the daemon
+(DNS rebinding). Mutating routes require the API token and `Content-Type: application/json`,
+and refuse a foreign `Origin`, so web pages cannot POST to it. Read-only routes need the token
+too when `host` is not loopback, and a non-loopback `host` is refused unless `token_file` or
+`token` is set.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `host` | `"127.0.0.1"` | Listen address. |
+| `host` | `"127.0.0.1"` | Listen address. Non-loopback values require `token_file` or `token`. |
 | `port` | `9390` | Listen port. CLI: `--api HOST:PORT` or env `GPUQ_API`. |
+| `token_file` | none | Absolute path of a file holding the API token. The daemon creates it with a random token, mode `0640`, when it is missing; users who can read it can use gpuq (see "Sharing the token" below). Excludes `token`. |
+| `token` | none | The API token itself. Anyone who can read the config can use it. |
 | `wait_stats` | `false` | Keep per-class queue wait statistics (count, mean, max, last, waits past `max_wait`) and show them in `status`. Costs nothing while off. |
 | `holds_file` | `$XDG_STATE_HOME/gpuq/holds.json` | Where `gpuq hold --until-release` and `gpuq hold -- CMD` holds are kept, so they survive a gpuq restart (a hold whose process is gone is dropped). |
 | `procs_elevate` | `[]` | Prefix for the on-demand `gpuq procs` scan, e.g. `["sudo", "-n"]`, to see other users' processes. Empty: gpuq scans as its own user. Nothing is scanned until asked. |
+
+### The API token
+
+The daemon and the `gpuq` CLI look for the token in the same order: `GPUQ_TOKEN` in the
+environment, then the file named by `token_file`, then `token`, then the state file
+`$XDG_STATE_HOME/gpuq/api-token` (else `~/.local/state/gpuq/api-token`). With none of the first
+three set, the daemon generates a token into the state file (mode `0600`) once and keeps it
+across restarts: only clients of the same user can read it. If it has no `XDG_STATE_HOME` or
+`HOME` to keep it in, the daemon refuses to start. It logs where its token comes from at
+startup, never the token itself. The CLI reads `token_file` and `token` from the default config
+locations (`/etc/gpuq/config.toml`, else `~/.config/gpuq/config.toml`).
+
+### Sharing the token
+
+When the daemon runs as one user (the packaged `gpuq` system user, or someone's account) and
+other users run `gpuq run`, give them the token through a group-readable `token_file`:
+
+```toml
+[api]
+token_file = "/var/lib/gpuq/api-token"   # any absolute path the daemon can create or read
+```
+
+```sh
+sudo systemctl restart gpuq                       # creates the file: gpuq:gpuq, mode 0640
+sudo usermod -aG gpuq alice                       # alice can now read it (after a new login)
+```
+
+The config has to be readable by those users, and the file by its group only: anyone who can
+read the token can take the card or end other users' leases. To choose the token yourself,
+write the file before starting the daemon (`install -m 0640 -g gpuq /dev/null FILE`, then the
+token on one line). Users who cannot read the file can still set `GPUQ_TOKEN`.
 
 ## [gpu]
 
@@ -215,7 +252,7 @@ The LLM server behind the gate and when it gives up the card.
 | `reload_delay_s` | `20` | Pause after the last job before reloading the resident model. |
 | `reload_slack_mib` | `1024` | Reload once VRAM is within this of the level seen right after the unload... |
 | `reload_wait_s` | `120` | ...or after waiting this long. |
-| `resume_grace_s` | `30` | After a gpuq restart, time for `gpuq run` clients to re-adopt their leases. |
+| `resume_grace_s` | `30` | After a gpuq restart, time for `gpuq run` clients to re-adopt their leases (the resume window is at least 5 s). |
 | `batch_hold_s` | `0` | Hold LLM requests this long behind yieldable batch jobs. `0` = off. |
 | `batch_hold_count` | `0` | Hand over earlier once this many LLM requests are queued. `0` = timer only. |
 

@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Instant};
 
+const API_TOKEN: &str = "daemon-test-token";
+
 struct Out {
     rc: i32,
     out: String,
@@ -51,6 +53,7 @@ fn gpuq(args: &[&str]) -> Command {
     cmd.args(args)
         .env_remove("NOTIFY_SOCKET")
         .env_remove("GPUQ_API")
+        .env_remove("GPUQ_TOKEN")
         .env_remove("GPUQ_LOG")
         .env_remove("RUST_LOG")
         .stdin(Stdio::null())
@@ -116,6 +119,7 @@ backend = "{backend_url}"
 
 [api]
 port = {api}
+token = "{token}"
 
 [gpu]
 vendor = "command"
@@ -133,6 +137,7 @@ resume_grace_s = 0.1
 "#,
             gate = self.gate_port,
             api = self.api_port,
+            token = API_TOKEN,
             probe = self.probe_script().display(),
             models = models.display(),
         );
@@ -150,6 +155,7 @@ struct Daemon {
     child: Child,
     api: String,
     gate: String,
+    state: PathBuf,
 }
 
 impl Daemon {
@@ -159,6 +165,7 @@ impl Daemon {
 
     async fn start_with(setup: &Setup, config: &Path, env: &[(&str, &Path)]) -> Daemon {
         let mut cmd = gpuq(&["daemon", "-c", config.to_str().unwrap()]);
+        cmd.env("XDG_STATE_HOME", setup.dir.path());
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -167,6 +174,7 @@ impl Daemon {
             child,
             api: setup.api(),
             gate: format!("127.0.0.1:{}", setup.gate_port),
+            state: setup.dir.path().to_path_buf(),
         };
         d.wait_healthy().await;
         d
@@ -197,7 +205,9 @@ impl Daemon {
 
     fn cli(&self, args: &[&str]) -> Command {
         let mut cmd = gpuq(args);
-        cmd.env("GPUQ_API", &self.api);
+        cmd.env("GPUQ_API", &self.api)
+            .env("GPUQ_TOKEN", API_TOKEN)
+            .env("XDG_STATE_HOME", &self.state);
         cmd
     }
 
@@ -353,6 +363,79 @@ async fn sigterm_exits_zero_quickly_and_drops_open_leases() {
     let _ = hold.kill().await;
 }
 
+/// Start the daemon of `setup`, with or without a state dir.
+async fn start_daemon(setup: &Setup, cfg: &Path, state_dir: bool) -> Daemon {
+    if state_dir {
+        return Daemon::start(setup, cfg).await;
+    }
+    let mut cmd = gpuq(&["daemon", "-c", cfg.to_str().unwrap()]);
+    cmd.env_remove("HOME").env_remove("XDG_STATE_HOME");
+    let d = Daemon {
+        child: cmd.spawn().unwrap(),
+        api: setup.api(),
+        gate: format!("127.0.0.1:{}", setup.gate_port),
+        state: setup.dir.path().to_path_buf(),
+    };
+    d.wait_healthy().await;
+    d
+}
+
+/// `gpuq run` keeps its job and re-adopts its lease across a daemon restart: checked with
+/// its secret when the daemon has a state dir, taken on trust when it has none.
+async fn run_survives_a_daemon_restart(state_dir: bool) {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let cfg = setup.config(&fake.url(), "");
+    let daemon = start_daemon(&setup, &cfg, state_dir).await;
+    let (ready, stop) = (setup.path("ready"), setup.path("stop"));
+    let script = r#"echo up > "$READY"; while [ ! -e "$STOP" ]; do sleep 0.05; done"#;
+    let mut cmd = daemon.cli(&[
+        "run", "--vram", "1G", "--name", "survivor", "--", "sh", "-c", script,
+    ]);
+    cmd.env("READY", &ready).env("STOP", &stop);
+    let child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "job never started");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let id = daemon.status_json().await["leases"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(daemon.terminate().await, 0);
+    let daemon = start_daemon(&setup, &cfg, state_dir).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = daemon.status_json().await;
+        if st["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["id"] == id.as_str())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "lease {id} not re-adopted: {st}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(&stop, "").unwrap();
+    let d = finish(child).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.err.contains("re-adopted"), "{}", d.err);
+    assert_eq!(daemon.terminate().await, 0);
+}
+
+#[tokio::test]
+async fn run_re_adopts_after_a_daemon_restart() {
+    run_survives_a_daemon_restart(true).await;
+}
+
+#[tokio::test]
+async fn run_re_adopts_after_a_daemon_restart_without_a_state_dir() {
+    run_survives_a_daemon_restart(false).await;
+}
+
 #[tokio::test]
 async fn sighup_is_ignored() {
     let fake = FakeLlamaSwap::start().await;
@@ -495,6 +578,7 @@ backend = "{backend_url}"
 
 [api]
 port = {api}
+token = "{token}"
 
 [gpu]
 driver_settle_s = 0.05
@@ -519,6 +603,7 @@ reload_when_idle = false
 "#,
             gate = self.gate_port,
             api = self.api_port,
+            token = API_TOKEN,
             p0 = p0.display(),
             p1 = p1.display(),
             models = models.display(),
@@ -574,6 +659,95 @@ async fn check_config_notes_when_any_is_unavailable() {
     let d = run_cli(&["check-config", "-c", cfg.to_str().unwrap()]).await;
     assert_eq!(d.rc, 0, "{}", d.err);
     assert!(d.out.contains("--card any"), "{}", d.out);
+}
+
+/// The config of `setup` with `[api] token = ...` replaced by `api` (e.g. nothing, or a
+/// `token_file` line).
+fn config_with_api_token(setup: &Setup, backend_url: &str, api: &str) -> PathBuf {
+    let p = setup.config(backend_url, "");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let text = text.replace(&format!("token = \"{API_TOKEN}\""), api);
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn daemon_keeps_a_generated_token_for_clients_of_its_user() {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let cfg = config_with_api_token(&setup, &fake.url(), "");
+    let daemon = Daemon::start(&setup, &cfg).await;
+    let token_file = setup.dir.path().join("gpuq/api-token");
+    let first = std::fs::read_to_string(&token_file).unwrap();
+    assert_eq!(first.trim().len(), 32, "{first:?}");
+    assert_eq!(mode(&token_file), 0o600);
+    // A client of the same user finds it without GPUQ_TOKEN.
+    let mut cmd = daemon.cli(&["run", "--vram", "1G", "--", "true"]);
+    cmd.env_remove("GPUQ_TOKEN");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    // A wrong token is refused, and the client says where its token came from.
+    let mut cmd = daemon.cli(&["release", "nothing"]);
+    cmd.env("GPUQ_TOKEN", "wrong");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_ne!(d.rc, 0);
+    assert!(
+        d.err.contains("unauthorized") && d.err.contains("GPUQ_TOKEN was refused"),
+        "{}",
+        d.err
+    );
+    assert_eq!(daemon.terminate().await, 0);
+    // The token survives a restart.
+    let daemon = Daemon::start(&setup, &cfg).await;
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap(), first);
+    assert_eq!(daemon.terminate().await, 0);
+}
+
+#[tokio::test]
+async fn daemon_creates_a_group_readable_token_file() {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let shared = setup.dir.path().join("shared/api-token");
+    let line = format!("token_file = \"{}\"", shared.display());
+    let cfg = config_with_api_token(&setup, &fake.url(), &line);
+    let daemon = Daemon::start(&setup, &cfg).await;
+    let token = std::fs::read_to_string(&shared).unwrap();
+    assert_eq!(mode(&shared), 0o640);
+    assert!(!setup.dir.path().join("gpuq/api-token").exists());
+    let mut cmd = daemon.cli(&["run", "--vram", "1G", "--", "true"]);
+    cmd.env("GPUQ_TOKEN", token.trim());
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert_eq!(daemon.terminate().await, 0);
+    // A token file the admin wrote is used as it is.
+    std::fs::write(&shared, "admin-chosen\n").unwrap();
+    let daemon = Daemon::start(&setup, &cfg).await;
+    let mut cmd = daemon.cli(&["run", "--vram", "1G", "--", "true"]);
+    cmd.env("GPUQ_TOKEN", "admin-chosen");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert_eq!(daemon.terminate().await, 0);
+}
+
+#[tokio::test]
+async fn daemon_without_a_token_or_a_state_dir_refuses_to_start() {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let cfg = config_with_api_token(&setup, &fake.url(), "");
+    let mut cmd = gpuq(&["daemon", "-c", cfg.to_str().unwrap()]);
+    cmd.env_remove("HOME").env_remove("XDG_STATE_HOME");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_ne!(d.rc, 0);
+    assert!(
+        d.err.contains("XDG_STATE_HOME") && d.err.contains("token_file"),
+        "{}",
+        d.err
+    );
 }
 
 #[tokio::test]

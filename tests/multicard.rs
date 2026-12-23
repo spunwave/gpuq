@@ -271,19 +271,22 @@ async fn primary_means_the_first_card_even_if_the_second_is_idle() {
 #[tokio::test(start_paused = true)]
 async fn resumed_lease_is_adopted_on_the_named_card() {
     let rig = MultiRig::start(2).await;
+    let first = rig.lease_on(named(1), "batch", 1000, false, "job").await;
+    let id = first.id().to_owned();
+    assert_eq!(first.card(), "gpu1");
     let mut req = request_on(named(1), "batch", Vram::Mib(1000), false, "job");
-    req.resume_id = Some("L-old".into());
+    req.resume_id = Some(id.clone());
+    req.resume_token = Some(first.resume_token().to_owned());
+    drop(first);
+    rig.wait_for(|st, _| st.leases.is_empty()).await;
     let lease = timeout(secs(1.0), rig.handle.acquire(req))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(lease.id(), "L-old");
+    assert_eq!(lease.id(), id);
     assert_eq!(lease.card(), "gpu1");
     let st = rig.status().await;
-    assert!(st
-        .leases
-        .iter()
-        .any(|l| l.id == "L-old" && l.card == "gpu1"));
+    assert!(st.leases.iter().any(|l| l.id == id && l.card == "gpu1"));
     drop(lease);
 }
 

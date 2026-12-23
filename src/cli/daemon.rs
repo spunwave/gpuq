@@ -409,12 +409,28 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         _ => Some(bind("gate", &cfg.gate.host, cfg.gate.port).await?),
     };
     let api_listener = bind("api", &cfg.api.host, cfg.api.port).await?;
+    let (api_token, token_source) = crate::config::token::for_daemon(&cfg.api)?;
+    tracing::info!("api: clients authenticate with the token from {token_source}");
 
     let desktop_probe = cards
         .iter()
         .find(|c| c.name == desktop_card)
         .map(|c| c.probe.clone());
     let handle = arbiter::spawn_cards(cfg.arbiter_settings(), cards, 0, backend.clone(), hook);
+    // Per API port so concurrent daemons do not share one file; the same daemon keeps its
+    // path across a restart on the same address. Without a state dir, `gpuq run` jobs still
+    // re-adopt their leases after a restart, taken on trust.
+    let resume_file = cfg
+        .api
+        .holds_path()
+        .map(|p| p.with_file_name(format!("resumes-{}.json", cfg.api.port)));
+    if resume_file.is_none() {
+        tracing::warn!(
+            "no state dir (XDG_STATE_HOME or HOME): after a restart, lease resumes cannot be \
+             checked and are taken on trust"
+        );
+    }
+    handle.set_resume_file(resume_file);
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
 
@@ -492,6 +508,8 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         Arc::new(move || reload_config(path.as_deref(), &cur, &h))
     };
     let mut api = Api::new(handle.clone(), extra)
+        .with_token(api_token)
+        .with_host(cfg.api.host.clone())
         .with_yield_signal(cfg.run.yield_signal.clone())
         .with_reload(reloader.clone())
         .with_procs(proc_scan(scan_cards, cfg.api.procs_elevate.clone()))

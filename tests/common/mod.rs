@@ -53,6 +53,7 @@ pub struct CardState {
     pub load_delay: Duration,
     pub unload_delay: Duration,
     pub unload_fails: bool,
+    pub unload_keeps_loaded: bool,
     pub load_fails: bool,
 }
 
@@ -71,6 +72,7 @@ impl Default for FakeCard {
             load_delay: ms(50),
             unload_delay: Duration::ZERO,
             unload_fails: false,
+            unload_keeps_loaded: false,
             load_fails: false,
         })))
     }
@@ -115,6 +117,11 @@ impl FakeCard {
 
     pub fn set_unload_fails(&self, on: bool) {
         self.lock().unload_fails = on;
+    }
+
+    /// Simulate a backend whose unload returns Ok but keeps reporting its models loaded.
+    pub fn set_unload_keeps_loaded(&self, on: bool) {
+        self.lock().unload_keeps_loaded = on;
     }
 
     pub fn set_load_fails(&self, on: bool) {
@@ -238,7 +245,9 @@ impl Backend for FakeBackend {
         }
         let mut s = self.card.lock();
         s.events.push("unload".into());
-        s.loaded.clear();
+        if !s.unload_keeps_loaded {
+            s.loaded.clear();
+        }
         Ok(())
     }
 
@@ -388,6 +397,7 @@ pub fn request(class: &str, vram: Vram, yieldable: bool, name: &str) -> LeaseReq
         name: name.into(),
         pid: None,
         resume_id: None,
+        resume_token: None,
         card: CardSel::Primary,
     }
 }

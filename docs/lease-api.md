@@ -8,6 +8,27 @@ long as its HTTP connection.** Open a request, wait for `granted`, do your work,
 connection to release. If your process dies, the connection drops and gpuq frees the card.
 There is no release call and nothing to clean up.
 
+## Authentication
+
+Every route but `/healthz` refuses (`403`) a `Host` header that does not name the daemon: on
+loopback any loopback name or address, on a specific address that address, on a wildcard bind
+any name. Read-only `GET` routes (`/status`, `/procs`, `/desktop`) need nothing more on
+loopback; on a non-loopback bind they need the token too. Every mutating route
+(`POST /lease`, `/release`, `/hold`, `/reload`, `/desktop/release`, `/desktop/restore`)
+requires:
+
+- `Authorization: Bearer <token>`. `docs/config.md` ("The API token") says where the daemon
+  takes it from; the `gpuq` CLI finds it the same way, so a client of the same user (or one
+  that can read `[api] token_file`) needs nothing. Other clients pass `GPUQ_TOKEN` or read
+  the token file.
+- `Content-Type: application/json` (a charset parameter is allowed), so no browser can send
+  one without a CORS preflight, which gpuq never answers.
+- No `Origin` header, or exactly `Origin: http://<Host>`.
+
+A duplicated `Host`, `Origin` or `Authorization` header is refused. Missing or wrong tokens
+get `401`, a bad `Host` or `Origin` `403`, any other `Content-Type` `415`, all before the body
+is read.
+
 ## POST /lease
 
 Body: a JSON object (at most 64 KiB). Every field is optional.
@@ -20,10 +41,11 @@ Body: a JSON object (at most 64 KiB). Every field is optional.
 | `yieldable` | `false` | If true, gpuq may ask you to give the card back. |
 | `name` | none | Shown in `gpuq status`. |
 | `pid` | none | Your process id, shown in status. |
-| `card` | any card with room | A card name from `gpuq status`; `"any"` for the first card with room; `"all"` for every card at once; a comma list such as `"gpu0,gpu1"` for those cards at once; `"primary"` for the first card. Missing or `null`: any card with room, or the primary card when no card has `visible_devices`. With `resume_id`, the lease is re-adopted on the cards named. |
+| `card` | any card with room | A card name from `gpuq status`; `"any"` for the first card with room; `"all"` for every card at once; a comma list such as `"gpu0,gpu1"` for those cards at once; `"primary"` for the first card. Missing or `null`: any card with room, or the primary card when no card has `visible_devices`. With `resume_id`, the lease is re-adopted on the cards it was granted, if they are free again. |
 | `cards` | none | A list of card names, all held at once: `["gpu0", "gpu1"]`. Same as a comma list in `card`. |
 | `card_count` | none | A number of cards, all held at once, any that have room (like `"any"`, for several). |
-| `resume_id` | none | Re-adopt a lease you held before (for example across a gpuq restart) under the same id, without queueing. |
+| `resume_id` | none | Re-adopt a lease you held before (for example after losing the connection or across a gpuq restart) under the same id: the `id` of its `granted` event, with `resume_token`. Only for a short window (at least 5 s, or `resume_grace_s` if longer) after the lease ends or gpuq restarts. If the cards are busy again, the lease waits in the queue; the class's `deny` applies as to a new request. Refused when the lease was revoked (`gpuq release` or evicted; 409, `"code": "resume_revoked"`), when its id is unknown, expired or comes without its token (400, `"code": "resume_unknown"`), or while it is still active (409, `"code": "lease_active"`). |
+| `resume_token` | none | The `resume_token` of the lease's `granted` event. The id alone shows in `/status` and the history; the token is only ever sent to the lease's own client. |
 
 Use at most one of `card`, `cards` and `card_count`. `vram` applies to each card of the lease.
 
@@ -35,10 +57,12 @@ a yieldable multi-card lease is asked to yield, as a single-card one would be.
 
 Errors come back as plain HTTP 400 with a JSON body, for example
 `{"error": "unknown class 'x'; known: realtime, llm, interactive, background, batch"}`. An
-unknown card is `{"error": "unknown card 'x'; known: gpu0, gpu1"}`. `"any"` and `card_count`
-are refused when not enough cards can be steered, that is, have an env (with several cards).
-A lease on several cards is refused when one of them has no env, when a card is listed twice,
-and when two cards of different vendors set the same variable (see `config.md`).
+unknown card is `{"error": "unknown card 'x'; known: gpu0, gpu1"}`. A VRAM size larger than a
+selected card's usable total (its total minus `margin_mib`) is refused the same way. `"any"`
+and `card_count` are refused when not enough cards can be steered, that is, have an env (with
+several cards). A lease on several cards is refused when one of them has no env, when a card
+is listed twice, and when two cards of different vendors set the same variable (see
+`config.md`).
 
 On success the answer is `200` with `Content-Type: application/x-ndjson`, chunked, one JSON
 object per line:
@@ -47,10 +71,10 @@ object per line:
 |---|---|
 | `{"event":"queued"}` | Immediately. |
 | `{"event":"ping"}` | Every 15 s while queued and while holding. Ignore it. |
-| `{"event":"granted","id":"...","card":"gpu0","cards":["gpu0"],"env":{},"yield_signal":"SIGUSR1"}` | Once, when the cards are yours. `cards` lists the cards you got, in grant order; `card` is the same names joined with commas (just the name for one card, never `any`). `env` is an object of variables that point your program at them, for example `{"CUDA_VISIBLE_DEVICES":"1"}` or, for two cards, `{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"}`; empty when the cards have none. `yield_signal` is gpuq's configured `[run] yield_signal`, for clients that pass yields on as a signal. |
+| `{"event":"granted","id":"...","resume_token":"...","card":"gpu0","cards":["gpu0"],"env":{},"yield_signal":"SIGUSR1"}` | Once, when the cards are yours. `id` names the lease (in status, `gpuq release`, and as `resume_id`); `resume_token` is the secret that proves the lease is yours when you re-adopt it: keep it to yourself. `cards` lists the cards you got, in grant order; `card` is the same names joined with commas (just the name for one card, never `any`). `env` is an object of variables that point your program at them, for example `{"CUDA_VISIBLE_DEVICES":"1"}` or, for two cards, `{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"}`; empty when the cards have none. `yield_signal` is gpuq's configured `[run] yield_signal`, for clients that pass yields on as a signal. |
 | `{"event":"yield"}` | At most once, only for yieldable leases, when something more important is waiting. |
 | `{"event":"denied","error":"..."}` | The request was refused after all (a holder's `deny` arrived meanwhile); the stream closes. Usually a refusal is a 409 answer instead. |
-| `{"event":"revoked"}` | Someone ended the lease with `gpuq release` (`POST /release`). The card is no longer yours; the stream then closes. Do not reconnect with `resume_id`. `gpuq run` sends the job its yield signal (SIGTERM if not yieldable). |
+| `{"event":"revoked"}` | Someone ended the lease with `gpuq release` (`POST /release`) or evicted it. The card is no longer yours; the stream then closes. Do not reconnect with `resume_id`: a revoked id is refused. `gpuq run` sends the job its yield signal (SIGTERM if not yieldable). |
 
 Apart from `revoked`, there is no terminal event. The stream just stays open.
 
@@ -60,8 +84,17 @@ Apart from `revoked`, there is no terminal event. The stream just stays open.
   A yieldable lease that ignores the request keeps the card; the waiter keeps waiting.
 - Dead clients are noticed at once when the socket closes. A peer that vanishes without
   closing is noticed by a failed ping write or the TCP timeout (about two ping intervals).
-- If your connection drops but you are still working, reconnect with the same `resume_id`.
-  `gpuq run` does this every 2 s.
+- If your connection drops but you are still working, reconnect with `resume_id` and
+  `resume_token` from your `granted` event, within the short resume window. `gpuq run` does
+  this every 2 s. Until the resume is granted, gpuq does not count your lease: if its cards
+  were given to someone else in the meantime (or after a restart, before you came back), the
+  resumed lease waits in the queue like any other, while your process may still be using the
+  card next to the new holder. Free the card or pause while you wait for `granted` again if
+  that matters.
+- gpuq keeps resume tokens in a file (mode `0600`) next to `[api] holds_file`, so they
+  survive a restart. Without a state dir (no `holds_file`, `XDG_STATE_HOME` or `HOME`) it
+  cannot check them after a restart: for one resume window after it starts, it takes the
+  resume of a lease it does not know on trust.
 
 ## Other routes
 
@@ -90,8 +123,11 @@ Unknown path: 404. Wrong method: 405. Arbiter stopped: 503.
 ## curl
 
 ```sh
+export GPUQ_TOKEN=$(cat ~/.local/state/gpuq/api-token)   # or your [api] token_file
+
 # Wait for the card, hold it until Ctrl-C
 curl -N -X POST http://127.0.0.1:9390/lease \
+  -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
   -d '{"class":"batch","vram":"8G","yieldable":true,"name":"my-job"}'
 # {"event":"queued"}
 # {"event":"granted","id":"L3f2a1-3","card":"gpu0","cards":["gpu0"],"env":{},"yield_signal":"SIGUSR1"}
@@ -100,11 +136,18 @@ curl -N -X POST http://127.0.0.1:9390/lease \
 
 # Two cards at once, 12 GiB on each
 curl -N -X POST http://127.0.0.1:9390/lease \
+  -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
   -d '{"class":"batch","vram":"12G","cards":["gpu0","gpu1"],"name":"train"}'
 # {"event":"granted","id":"L3f2a1-4","card":"gpu0,gpu1","cards":["gpu0","gpu1"],
 #  "env":{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"},"yield_signal":"SIGUSR1"}
 
+# Read-only routes need no token on loopback (add the header on a non-loopback bind)
 curl -s http://127.0.0.1:9390/status
+
+# End a lease or drop a queued job
+curl -s -X POST http://127.0.0.1:9390/release \
+  -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"id":"my-job"}'
 ```
 
 `-N` turns off curl's output buffering, so you see events as they happen.
@@ -115,11 +158,15 @@ Standard library only. It waits for the card, runs work in steps, and stops clea
 yield.
 
 ```python
-import http.client, json, threading
+import http.client, json, os, threading
 
 def run_with_lease(work_step, body):
     conn = http.client.HTTPConnection("127.0.0.1", 9390)
-    conn.request("POST", "/lease", json.dumps(body))
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["GPUQ_TOKEN"],
+    }
+    conn.request("POST", "/lease", json.dumps(body), headers)
     resp = conn.getresponse()                  # headers arrive immediately
     granted, yield_now = threading.Event(), threading.Event()
 

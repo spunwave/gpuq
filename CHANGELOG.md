@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
 ### Added
 
 - `[class.NAME]`: optional scheduling rules per class (`priority`, `wait_for_llm_idle`,
@@ -38,6 +40,47 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `wait_for_llm_idle`; `idle_wait_classes` is kept as shorthand for `"idle"`.
 - A revoked lease also reads as a yield request, so services managed by gpuq stop when
   evicted or released.
+
+### Fixed
+
+- An unload whose backend still reports models loaded after `settle_timeout` now fails and
+  backs off instead of granting the card over the loaded model; waiting jobs say why. The
+  timeout counts from the unload itself, not from before the slot saves.
+- A lease asking for more VRAM than a card can ever offer (its total minus `margin_mib`) is
+  refused with a 400 instead of waiting forever, and a queued one is refused (`denied` event)
+  as soon as the card's size is known. Such a job no longer unloads the LLM or holds back
+  other work; whether a job fits on an emptied card is judged by the card's size only.
+
+### Security
+
+- **Breaking:** the control API authenticates. Mutating routes (`POST /lease`, `/release`,
+  `/hold`, `/reload`, `/desktop/release`, `/desktop/restore`) answer `401` without
+  `Authorization: Bearer <token>` and `415` without `Content-Type: application/json`, and
+  refuse a foreign `Origin` (`403`). Every route but `/healthz` refuses a `Host` that does not
+  name the daemon (`403`, DNS rebinding). On a non-loopback `[api] host` the read-only routes
+  need the token too, and such a host is refused unless `token_file` or `token` is set.
+- New `[api] token_file` and `[api] token`. The daemon and the CLI look for the token in the
+  same order: `GPUQ_TOKEN`, `token_file`, `token`, then `~/.local/state/gpuq/api-token`, which
+  the daemon generates (mode `0600`) and keeps across restarts when nothing is configured. A
+  `token_file` the daemon creates is mode `0640`, for sharing by group. The daemon logs where
+  its token comes from, and refuses to start when it would have to generate one but has no
+  `XDG_STATE_HOME` or `HOME` to keep it in. A refused CLI says where its token came from.
+- Re-adopting a lease (`resume_id`) needs the new `resume_token` of its `granted` event,
+  a secret only the lease's client gets; the id alone, shown in `/status` and the history, no
+  longer takes a lease over. A resume works within a short window (at least 5 s, or
+  `resume_grace_s`) after a connection loss or a restart, queues when the cards are busy
+  instead of being granted over another lease, obeys `deny`, and is refused for revoked
+  (`gpuq release`, evicted), unknown, expired or still-active leases, with a `code` in the
+  error. Resume tokens survive a restart in `resumes-PORT.json` (mode `0600`) next to the
+  holds file; without a state dir, resumes after a restart are taken on trust as before.
+
+Upgrading: with the daemon and its clients under one user, nothing to do. When other users
+run `gpuq` against it (the packaged `gpuq` system user, or a daemon run from someone else's
+account), set `[api] token_file` to a path the daemon can create, restart it, and add those
+users to the daemon's group (`docs/config.md`, "Sharing the token"); or hand them the token
+through `GPUQ_TOKEN`. Scripts that call the API directly need the two headers
+(`docs/lease-api.md`). Jobs started by an older `gpuq run` cannot re-adopt their lease after
+the upgrade (they have no resume token): restart the daemon while no `gpuq run` job runs.
 
 ## [0.4.1] - 2026-11-10
 
@@ -230,7 +273,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Control API and the `daemon`, `check-config`, `status`, `run` and `hold` commands.
 - Static musl binaries, `.deb` and `.rpm` packages, and a PKGBUILD.
 
-[Unreleased]: https://github.com/spunwave/gpuq/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/spunwave/gpuq/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/spunwave/gpuq/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/spunwave/gpuq/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/spunwave/gpuq/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/spunwave/gpuq/compare/v0.3.0...v0.3.1

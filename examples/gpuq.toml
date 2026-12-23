@@ -12,10 +12,14 @@ port = 8080
 backend = "http://127.0.0.1:8081"
 
 [api]
-# Control API used by the `gpuq` CLI and by lease clients. Keep it on loopback: anyone who
-# can reach it can take the card.
+# Control API used by the `gpuq` CLI and by lease clients. Keep it on loopback. Mutating
+# routes need the API token: $GPUQ_TOKEN, else token_file, else token, else one the daemon
+# generates in ~/.local/state/gpuq/api-token (readable by its own user only). To let other
+# users run `gpuq run`, use a group-readable token_file (docs/config.md, "Sharing the token").
+# A non-loopback host requires token_file or token.
 host = "127.0.0.1"
 port = 9390
+# token_file = "/var/lib/gpuq/api-token"   # created mode 0640 when missing
 
 [gpu]
 # With nothing else set, gpuq detects every AMD and NVIDIA GPU and manages all of them,

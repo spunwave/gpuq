@@ -139,6 +139,33 @@ async fn malformed_request_is_rejected() {
 }
 
 #[tokio::test]
+async fn oversized_vram_request_is_rejected() {
+    let api = api().await;
+    let over = TOTAL_MIB - 256 + 1;
+    let (status, body) = api
+        .post_lease_raw(json!({"class": "batch", "vram_mib": over}))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let err = body["error"].as_str().unwrap();
+    assert!(
+        err.contains("exceeds") && err.contains("usable") && err.contains("gpu0"),
+        "{err}"
+    );
+    assert!(api.rig.status().await.queue.is_empty());
+    let (status, body) = api
+        .post(
+            "/hold",
+            json!({"class": "batch", "name": "huge", "vram_mib": over}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("exceeds"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn status_endpoint() {
     let api = api().await;
     let (code, text) = api.get("/status").await;
@@ -232,16 +259,110 @@ async fn client_leaving_while_queued_leaves_the_queue() {
 }
 
 #[tokio::test]
-async fn resumed_lease_keeps_its_id() {
+async fn lease_readopts_after_connection_loss() {
     let api = api().await;
     let mut ev = api
-        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "old", "resume_id": "abc123"}))
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "old"}))
         .await;
-    assert_eq!(ev.granted().await, "abc123");
+    let (id, token) = ev.granted_with_token().await;
+    ev.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+    // The id alone (it shows in /status) is not enough.
+    let (status, v) = api
+        .post_lease_raw(json!({"class": "batch", "vram_mib": 1000, "resume_id": id.as_str()}))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["code"], "resume_unknown", "{v}");
+    let (_, st) = api.get("/status").await;
+    assert!(!st.contains(&token), "{st}");
+    let mut again = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "old",
+                         "resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(again.granted_with_token().await, (id.clone(), token));
     let st = api.rig.status().await;
     assert_eq!(st.leases.len(), 1);
-    assert_eq!(st.leases[0].id, "abc123");
+    assert_eq!(st.leases[0].id, id);
+    again.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+}
+
+#[tokio::test]
+async fn arbitrary_or_duplicate_resume_id_is_refused() {
+    let api = api().await;
+    let (status, v) = api
+        .post_lease_raw(json!({"class": "batch", "vram_mib": 1000, "resume_id": "L-old"}))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("resume_id"), "{v}");
+    assert_eq!(v["code"], "resume_unknown", "{v}");
+    let mut ev = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "active"}))
+        .await;
+    let (id, token) = ev.granted_with_token().await;
+    let (status, v) = api
+        .post_lease_raw(json!({"resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["code"], "lease_active", "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("already active"),
+        "{v}"
+    );
+    assert_eq!(api.rig.status().await.leases.len(), 1);
     ev.close();
+}
+
+#[tokio::test]
+async fn resume_after_revocation_is_refused() {
+    let api = api().await;
+    let mut ev = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "revoked"}))
+        .await;
+    let (id, token) = ev.granted_with_token().await;
+    let (status, v) = api.post("/release", json!({"id": id.as_str()})).await;
+    assert_eq!(status, 200, "{v}");
+    ev.until("revoked").await;
+    let (status, v) = api
+        .post_lease_raw(json!({"resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["code"], "resume_revoked", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("revoked"), "{v}");
+    assert!(api.rig.status().await.leases.is_empty());
+}
+
+#[tokio::test]
+async fn resume_while_cards_busy_requeues_without_overlapping() {
+    let api = api().await;
+    let mut first = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "job"}))
+        .await;
+    let (id, token) = first.granted_with_token().await;
+    first.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+    let mut busy = api
+        .lease_ok(json!({"class": "batch", "vram": "all", "name": "busy"}))
+        .await;
+    busy.granted().await;
+    let mut again = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "job",
+                         "resume_id": id.as_str(), "resume_token": token.as_str()}))
+        .await;
+    assert_eq!(again.event().await, "queued");
+    assert!(
+        status_within(&api.rig, PING * 3, |s| s.queue.len() == 1
+            && s.leases.len() == 1)
+        .await
+    );
+    assert_eq!(api.rig.status().await.leases[0].name, "busy");
+    busy.close();
+    let seen = again.until("granted").await;
+    assert_eq!(seen.last().unwrap()["id"], id.as_str());
+    let st = api.rig.status().await;
+    assert_eq!(st.leases.len(), 1);
+    assert_eq!(st.leases[0].id, id);
+    again.close();
     assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
 }
 
@@ -294,6 +415,8 @@ async fn unknown_card_is_a_400_listing_the_known_ones() {
     let (api, _) = TestApi::start_two_cards(&[], &[], PING).await;
     let r = client()
         .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
         .body(json!({"card": "x"}).to_string())
         .send()
         .await
@@ -309,6 +432,8 @@ async fn any_without_a_steerable_card_is_a_400() {
     let (two, _) = TestApi::start_two_cards(&[], &[], PING).await;
     let r = client()
         .post(two.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
         .body(json!({"card": "any"}).to_string())
         .send()
         .await
@@ -357,11 +482,15 @@ async fn a_lease_pinned_to_gpu1_is_granted_there_with_its_env() {
     assert_eq!(st.leases[0].card, "gpu1");
     // Re-adopting with the same card keeps it there.
     let id = granted["id"].as_str().unwrap().to_owned();
+    let token = granted["resume_token"].as_str().unwrap().to_owned();
     ev.close();
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
     let mut again = api
-        .lease_ok(json!({"vram_mib": 1000, "card": "gpu1", "resume_id": id}))
+        .lease_ok(json!({"vram_mib": 1000, "card": "gpu1",
+                         "resume_id": id.as_str(), "resume_token": token.as_str()}))
         .await;
     assert_eq!(again.until("granted").await.pop().unwrap()["card"], "gpu1");
+    again.close();
 }
 
 // ---------------------------------------------------------------------- several cards
@@ -511,6 +640,339 @@ async fn status_json_has_schema_and_version() {
         .unwrap()
         .starts_with(env!("CARGO_PKG_VERSION")));
     assert!(v.get("wait_stats").is_none(), "wait stats are opt-in");
+}
+
+#[tokio::test]
+async fn mutating_routes_require_token() {
+    let api = api().await;
+    for path in [
+        "/lease",
+        "/release",
+        "/hold",
+        "/reload",
+        "/desktop/release",
+        "/desktop/restore",
+    ] {
+        let r = client()
+            .post(api.url(path))
+            .header("Content-Type", "application/json")
+            .body(json!({"vram_mib": 1000, "name": "unauth"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "{path}");
+        let v: Value = r.json().await.unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("unauthorized"),
+            "{path}: {v}"
+        );
+    }
+    // A wrong token is rejected the same way.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", "Bearer wrong-token")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let st = api.rig.status().await;
+    assert!(st.leases.is_empty() && st.queue.is_empty(), "{st:?}");
+}
+
+#[tokio::test]
+async fn cross_origin_simple_post_is_rejected() {
+    let api = api().await;
+    // A malicious page sending a simple cross-origin POST with valid JSON: rejected by Origin.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Origin", "http://evil.example")
+        .body(json!({"vram_mib": 1000, "name": "evil"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let v: Value = r.json().await.unwrap();
+    assert!(v["error"].as_str().unwrap().contains("cross-origin"), "{v}");
+    // A browser simple POST (text/plain, no token) is rejected before the body is read.
+    let r = client()
+        .post(api.url("/release"))
+        .header("Content-Type", "text/plain")
+        .header("Origin", "http://evil.example")
+        .body(r#"{"id":"anything"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    // A null Origin and a rebinding Host/Origin are rejected too.
+    for origin in ["null", "http://evil.example"] {
+        let r = client()
+            .post(api.url("/lease"))
+            .header("Host", "evil.example")
+            .header("Origin", origin)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{origin}");
+    }
+    let st = api.rig.status().await;
+    assert!(st.leases.is_empty() && st.queue.is_empty(), "{st:?}");
+    // A same-origin request with a matching Origin is accepted.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Origin", format!("http://{}", api.addr))
+        .body(json!({"vram_mib": 1000, "name": "same-origin"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    drop(r);
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+}
+
+#[tokio::test]
+async fn mutating_routes_require_json_content_type() {
+    let api = api().await;
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        let mut req = client()
+            .post(api.url("/lease"))
+            .header("Authorization", format!("Bearer {TOKEN}"));
+        if let Some(ct) = content_type {
+            req = req.header("Content-Type", ct);
+        }
+        let r = req
+            .body(json!({"vram_mib": 1000}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 415, "{content_type:?}");
+        let v: Value = r.json().await.unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("Content-Type"),
+            "{content_type:?}: {v}"
+        );
+    }
+    assert!(api.rig.status().await.leases.is_empty());
+    // JSON with a charset parameter is fine.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(json!({"vram_mib": 1000}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    drop(r);
+}
+
+#[tokio::test]
+async fn client_with_token_flows_still_granted() {
+    let api = api().await;
+    let mut ev = api
+        .lease_ok(json!({"vram_mib": 1000, "name": "with-token"}))
+        .await;
+    ev.granted().await;
+    let (status, body) = api.post("/release", json!({"id": "with-token"})).await;
+    assert_eq!(status, 200, "{body}");
+    ev.until("revoked").await;
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+}
+
+#[tokio::test]
+async fn get_status_and_healthz_need_no_token() {
+    let api = api().await;
+    for path in ["/status", "/healthz"] {
+        let r = client().get(api.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+    }
+}
+
+/// GET `path` on `api` with `Host: host` and maybe a token; the status.
+async fn get_as(api: &TestApi, path: &str, host: &str, token: Option<&str>) -> u16 {
+    let mut req = client().get(api.url(path)).header("Host", host);
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    req.send().await.unwrap().status().as_u16()
+}
+
+/// POST an empty release with `Host: host` and the right token; the status.
+async fn release_as(api: &TestApi, host: &str) -> u16 {
+    client()
+        .post(api.url("/release"))
+        .header("Host", host)
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(json!({"id": "nothing"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn get_routes_check_the_host_header() {
+    let api = api().await;
+    let port = api.addr.port();
+    for host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        assert_eq!(get_as(&api, "/status", &host, None).await, 200, "{host}");
+    }
+    // A page whose name was rebound to 127.0.0.1 still sends its own name.
+    for path in ["/status", "/procs"] {
+        assert_eq!(
+            get_as(&api, path, "evil.example", None).await,
+            403,
+            "{path}"
+        );
+    }
+    // Health checks stay open.
+    assert_eq!(get_as(&api, "/healthz", "evil.example", None).await, 200);
+}
+
+#[tokio::test]
+async fn ipv6_loopback_bind_accepts_loopback_names_only() {
+    let api = TestApi::start_bound(PING, "::1").await;
+    let port = api.addr.port();
+    assert_eq!(
+        get_as(&api, "/status", &format!("[::1]:{port}"), None).await,
+        200
+    );
+    assert_eq!(
+        get_as(&api, "/status", &format!("localhost:{port}"), None).await,
+        200
+    );
+    assert_eq!(
+        get_as(&api, "/status", &format!("[::2]:{port}"), None).await,
+        403
+    );
+    assert_eq!(get_as(&api, "/status", "[::1", None).await, 403);
+    assert_eq!(release_as(&api, &format!("[::1]:{port}")).await, 404);
+}
+
+#[tokio::test]
+async fn wildcard_bind_needs_the_token_on_reads() {
+    for bind in ["0.0.0.0", "::", "[::]"] {
+        let api = TestApi::start_bound(PING, bind).await;
+        // Any name reaches it, but only with the token, reads included.
+        for path in ["/status", "/procs"] {
+            assert_eq!(
+                get_as(&api, path, "gpu-box.lan", None).await,
+                401,
+                "{bind} {path}"
+            );
+            assert_eq!(
+                get_as(&api, path, "gpu-box.lan", Some("wrong")).await,
+                401,
+                "{bind} {path}"
+            );
+            assert_eq!(
+                get_as(&api, path, "gpu-box.lan", Some(TOKEN)).await,
+                200,
+                "{bind} {path}"
+            );
+        }
+        assert_eq!(get_as(&api, "/healthz", "gpu-box.lan", None).await, 200);
+        assert_eq!(release_as(&api, "gpu-box.lan:9390").await, 404, "{bind}");
+    }
+}
+
+#[tokio::test]
+async fn specific_ip_bind_wants_that_ip_in_host() {
+    let api = TestApi::start_bound(PING, "192.0.2.7").await;
+    assert_eq!(
+        get_as(&api, "/status", "192.0.2.7:9390", Some(TOKEN)).await,
+        200
+    );
+    assert_eq!(get_as(&api, "/status", "192.0.2.7:9390", None).await, 401);
+    assert_eq!(
+        get_as(&api, "/status", "192.0.2.8:9390", Some(TOKEN)).await,
+        403
+    );
+    assert_eq!(
+        get_as(&api, "/status", "127.0.0.1:9390", Some(TOKEN)).await,
+        403
+    );
+    assert_eq!(release_as(&api, "192.0.2.7").await, 404);
+    assert_eq!(release_as(&api, "localhost").await, 403);
+    let api = TestApi::start_bound(PING, "2001:db8::7").await;
+    assert_eq!(
+        get_as(&api, "/status", "[2001:db8:0::7]:9390", Some(TOKEN)).await,
+        200
+    );
+    assert_eq!(
+        get_as(&api, "/status", "[2001:db8::8]:9390", Some(TOKEN)).await,
+        403
+    );
+}
+
+#[tokio::test]
+async fn duplicate_origin_host_or_authorization_headers_are_refused() {
+    let api = api().await;
+    let same = format!("http://{}", api.addr);
+    let post = || {
+        client()
+            .post(api.url("/release"))
+            .header("Content-Type", "application/json")
+            .body(json!({"id": "nothing"}).to_string())
+    };
+    let r = post()
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Origin", &same)
+        .header("Origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = post()
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Origin", &same)
+        .header("Origin", &same)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = post()
+        .header("Authorization", "Bearer wrong")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // A token with the right prefix or in the wrong scheme is no token.
+    for auth in [
+        format!("Bearer {TOKEN}x"),
+        format!("Bearer {}", &TOKEN[..TOKEN.len() - 1]),
+        format!("Basic {TOKEN}"),
+        TOKEN.to_owned(),
+    ] {
+        let r = post().header("Authorization", &auth).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{auth}");
+    }
+    // The right token in any case of the scheme name.
+    let r = post()
+        .header("Authorization", format!("bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
 }
 
 #[tokio::test]

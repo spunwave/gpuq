@@ -21,6 +21,7 @@ fn gpuq(addr: SocketAddr, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_gpuq"));
     cmd.args(args)
         .env("GPUQ_API", addr.to_string())
+        .env("GPUQ_TOKEN", TOKEN)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -311,6 +312,25 @@ async fn status_shows_a_lease() {
 }
 
 #[tokio::test]
+async fn client_reads_token_from_client_file() {
+    let api = api().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("gpuq")).unwrap();
+    std::fs::write(dir.path().join("gpuq/api-token"), format!("{TOKEN}\n")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gpuq"));
+    cmd.args(["run", "--vram", "1G", "--", "true"])
+        .env("GPUQ_API", api.addr.to_string())
+        .env_remove("GPUQ_TOKEN")
+        .env("XDG_STATE_HOME", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+}
+
+#[tokio::test]
 async fn exit_code_69_when_gpuq_is_down() {
     let addr = free_addr().await;
     let d = run(addr, &["status"]).await;
@@ -489,6 +509,18 @@ async fn an_unknown_card_exits_1() {
     let d = run(api.addr, &["hold", "--card", "nope"]).await;
     assert_eq!(d.rc, 1);
     assert!(d.err.contains("unknown card"), "{}", d.err);
+}
+
+#[tokio::test]
+async fn an_oversized_vram_request_is_reported() {
+    let api = api().await;
+    let d = run(api.addr, &["run", "--vram", "25G", "--", "true"]).await;
+    assert_eq!(d.rc, 1, "{}", d.err);
+    assert!(
+        d.err.contains("exceeds") && d.err.contains("usable"),
+        "{}",
+        d.err
+    );
 }
 
 #[tokio::test]

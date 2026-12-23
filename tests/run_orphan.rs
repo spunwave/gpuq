@@ -36,6 +36,7 @@ async fn job_dies_when_gpuq_run_is_killed() {
     let mut run = Command::new(env!("CARGO_BIN_EXE_gpuq"))
         .args(["run", "--vram", "1G", "--", "sh", "-c", &script])
         .env("GPUQ_API", api.addr.to_string())
+        .env("GPUQ_TOKEN", TOKEN)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

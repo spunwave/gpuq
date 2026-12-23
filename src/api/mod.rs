@@ -10,6 +10,10 @@
 //! * `GET /desktop`, `POST /desktop/release`, `POST /desktop/restore`: the `[desktop]`
 //!   feature, when it is on. See `docs/desktop.md`.
 //!
+//! Every route but `/healthz` rejects a `Host` that does not name the daemon. Mutating routes
+//! require `Authorization: Bearer <token>` and `Content-Type: application/json`, and reject a
+//! foreign `Origin`. Read-only GET routes need the token only on a non-loopback bind.
+//!
 //! Each lease stream is driven by one task that owns the pending acquire and then the
 //! [`Lease`](crate::arbiter::Lease). The response body only holds the receiving end of a
 //! channel plus a guard that aborts that task, so whenever hyper drops the body (client gone,
@@ -34,7 +38,7 @@ use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
-use hyper::header::CONTENT_TYPE;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -84,6 +88,10 @@ pub struct Api {
     reload: Option<Reloader>,
     procs: Option<ProcScan>,
     holds: Holds,
+    token: Option<String>,
+    bind_host: String,
+    /// `bind_host` is a loopback address: read-only routes need no token.
+    loopback: bool,
 }
 
 /// On-demand scan of the processes that use each card: `{card: [holder, ...]}` with the
@@ -110,7 +118,26 @@ impl Api {
             reload: None,
             procs: None,
             holds: Holds::default(),
+            token: None,
+            bind_host: "127.0.0.1".into(),
+            loopback: true,
         }
+    }
+
+    /// Require `Authorization: Bearer <token>` on mutating routes. An empty token disables
+    /// all mutations (the default until one is configured).
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        self.token = (!token.is_empty()).then_some(token);
+        self
+    }
+
+    /// The host this API binds to: requests must name it in `Host` (any name for a wildcard
+    /// bind), and a non-loopback one needs the token on read-only routes too.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.bind_host = host.into();
+        self.loopback = is_loopback_name(bind_name(&self.bind_host));
+        self
     }
 
     /// Keep the holds of `gpuq hold --until-release` and `gpuq hold -- CMD` here (the default
@@ -193,6 +220,9 @@ impl Api {
     }
 
     async fn route(&self, req: Request<Incoming>) -> Response<RespBody> {
+        if let Some(resp) = self.check(&req) {
+            return resp;
+        }
         match (req.method(), req.uri().path()) {
             (&Method::GET, "/status") => self.status().await,
             (&Method::GET, "/healthz") => text(StatusCode::OK, "ok"),
@@ -228,6 +258,87 @@ impl Api {
             }
             _ => json_resp(StatusCode::NOT_FOUND, json!({"error": "not found"})),
         }
+    }
+
+    /// Refuse a request before its body is read:
+    ///
+    /// * a `Host` that does not name this daemon (403): a web page that rebinds its own name
+    ///   to 127.0.0.1 still sends that name;
+    /// * on mutating routes, an `Origin` other than `http://<Host>` (403), a missing or wrong
+    ///   token (401), a body that is not `application/json` (415, so no browser can send it
+    ///   without a CORS preflight, which gpuq never answers);
+    /// * on a non-loopback bind, every route but `/healthz` without the token (401).
+    ///
+    /// `/healthz` is always open, for health checks.
+    fn check(&self, req: &Request<Incoming>) -> Option<Response<RespBody>> {
+        let path = req.uri().path();
+        if path == "/healthz" {
+            return None;
+        }
+        let Some((host, authority)) = request_host(req) else {
+            return Some(json_resp(
+                StatusCode::FORBIDDEN,
+                json!({"error": "forbidden: invalid Host header"}),
+            ));
+        };
+        if !host_allowed(&self.bind_host, &host) {
+            return Some(json_resp(
+                StatusCode::FORBIDDEN,
+                json!({"error": "forbidden: unexpected Host header"}),
+            ));
+        }
+        let mutating = req.method() == Method::POST
+            && matches!(
+                path,
+                "/lease"
+                    | "/release"
+                    | "/hold"
+                    | "/reload"
+                    | "/desktop/release"
+                    | "/desktop/restore"
+            );
+        if !mutating {
+            if !self.loopback && !self.authorized(req) {
+                return Some(unauthorized());
+            }
+            return None;
+        }
+        if !origin_allowed(req, &authority) {
+            return Some(json_resp(
+                StatusCode::FORBIDDEN,
+                json!({"error": "forbidden: cross-origin request"}),
+            ));
+        }
+        if !self.authorized(req) {
+            return Some(unauthorized());
+        }
+        if !json_content_type(req) {
+            return Some(json_resp(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                json!({"error": "Content-Type must be application/json"}),
+            ));
+        }
+        None
+    }
+
+    fn authorized(&self, req: &Request<Incoming>) -> bool {
+        let Some(want) = self.token.as_deref().filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        let mut values = req.headers().get_all(AUTHORIZATION).iter();
+        let Some(value) = values.next() else {
+            return false;
+        };
+        if values.next().is_some() {
+            return false;
+        }
+        let Ok(text) = value.to_str() else {
+            return false;
+        };
+        let Some((scheme, got)) = text.split_once(' ') else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(got.as_bytes(), want.as_bytes())
     }
 
     async fn status(&self) -> Response<RespBody> {
@@ -422,6 +533,13 @@ impl Api {
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
         }
+        if let Err(e) = self
+            .arbiter
+            .check_vram(&lease_req.card, lease_req.vram)
+            .await
+        {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
+        }
         let owner = lease_req.name.clone();
         let fresh = match self.holds.get(&owner) {
             Some(h) if h.class == lease_req.class && h.pid == pid => false,
@@ -498,22 +616,40 @@ impl Api {
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
         }
-        if lease_req.resume_id.is_none() {
-            match self.arbiter.check_denied(&lease_req.class).await {
-                Err(e @ ArbiterError::Denied(_)) => {
-                    return json_resp(
-                        StatusCode::CONFLICT,
-                        json!({"error": e.to_string(), "denied": true}),
-                    )
-                }
-                Err(e) => {
-                    return json_resp(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error": e.to_string()}),
-                    )
-                }
-                Ok(()) => {}
+        if let Err(e) = self
+            .arbiter
+            .check_vram(&lease_req.card, lease_req.vram)
+            .await
+        {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
+        }
+        if lease_req.resume_id.is_some() {
+            if let Err(e) = self.arbiter.check_resume(&lease_req).await {
+                // `code` lets clients tell "never again" from "not now" without parsing text.
+                let (status, code) = match e {
+                    ArbiterError::LeaseAlreadyActive(_) => (StatusCode::CONFLICT, "lease_active"),
+                    ArbiterError::ResumeRevoked(_) => (StatusCode::CONFLICT, "resume_revoked"),
+                    ArbiterError::ResumeUnknown => (StatusCode::BAD_REQUEST, "resume_unknown"),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                };
+                return json_resp(status, json!({"error": e.to_string(), "code": code}));
             }
+        }
+        // A resumed lease queues again like any other, so its class's `deny` applies too.
+        match self.arbiter.check_denied(&lease_req.class).await {
+            Err(e @ ArbiterError::Denied(_)) => {
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    json!({"error": e.to_string(), "denied": true}),
+                )
+            }
+            Err(e) => {
+                return json_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": e.to_string()}),
+                )
+            }
+            Ok(()) => {}
         }
         let (tx, rx) = mpsc::channel(8);
         let task = tokio::spawn(lease_stream(
@@ -545,7 +681,7 @@ struct RawLease {
 }
 
 /// `class` (default batch), `label` (or `name`), `vram`/`vram_mib`,
-/// `yieldable`, `pid`, `resume_id` and the card fields.
+/// `yieldable`, `pid`, `resume_id`/`resume_token` and the card fields.
 fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
     let v: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let obj = v.as_object().ok_or("body must be a JSON object")?;
@@ -582,6 +718,7 @@ fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
         Some(Value::String(_)) => None,
         Some(v) => return Err(format!("bad resume_id {v}")),
     };
+    let resume_token = text("resume_token")?.filter(|t| !t.is_empty());
     let card = parse_cards(obj)?;
     let name = match text("label")? {
         Some(l) => l,
@@ -601,6 +738,7 @@ fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
             pid,
             card,
             resume_id,
+            resume_token,
         },
         yieldable,
         vram,
@@ -725,6 +863,142 @@ fn no_desktop() -> Response<RespBody> {
     )
 }
 
+fn unauthorized() -> Response<RespBody> {
+    let mut resp = json_resp(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "unauthorized: send Authorization: Bearer <api token>"}),
+    );
+    resp.headers_mut()
+        .insert(WWW_AUTHENTICATE, "Bearer".parse().expect("static header"));
+    resp
+}
+
+/// The request's `Host` header: its normalized host name/IP and lowercased authority.
+fn request_host(req: &Request<Incoming>) -> Option<(String, String)> {
+    let mut values = req.headers().get_all(HOST).iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (host, _) = parse_authority(raw)?;
+    Some((host, raw.to_ascii_lowercase()))
+}
+
+/// Split `host[:port]` or `[ipv6][:port]`, rejecting anything that is not an authority.
+fn parse_authority(raw: &str) -> Option<(String, Option<u16>)> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    let port = |p: &str| -> Option<u16> {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u16>().ok()
+    };
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        let ip = inside.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = match after {
+            "" => None,
+            s => Some(port(s.strip_prefix(':')?)?),
+        };
+        return Some((ip.to_string(), port));
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((h, p)) => (h, Some(port(p)?)),
+        None => (raw, None),
+    };
+    if host.is_empty()
+        || host.contains(':')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn is_loopback_name(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// A bind address without the brackets of `[::1]`.
+fn bind_name(bind_host: &str) -> &str {
+    bind_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+}
+
+fn host_allowed(bind_host: &str, host: &str) -> bool {
+    let bind = bind_name(bind_host);
+    if matches!(bind, "" | "*" | "0.0.0.0" | "::") {
+        return true;
+    }
+    if is_loopback_name(bind) {
+        return is_loopback_name(host);
+    }
+    match (
+        bind.parse::<std::net::IpAddr>(),
+        host.parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(b), Ok(h)) => b == h,
+        _ => host.eq_ignore_ascii_case(bind),
+    }
+}
+
+fn origin_allowed(req: &Request<Incoming>, authority: &str) -> bool {
+    let mut values = req.headers().get_all(ORIGIN).iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = value.to_str() else {
+        return false;
+    };
+    let Some((scheme, origin_authority)) = origin.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http")
+        && parse_authority(origin_authority).is_some()
+        && origin_authority.eq_ignore_ascii_case(authority)
+}
+
+fn json_content_type(req: &Request<Incoming>) -> bool {
+    let mut values = req.headers().get_all(CONTENT_TYPE).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    text.split(';')
+        .next()
+        .map(str::trim)
+        .is_some_and(|media| media.eq_ignore_ascii_case("application/json"))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
 fn json_resp(status: StatusCode, v: Value) -> Response<RespBody> {
     let mut resp = Response::new(Full::new(Bytes::from(v.to_string())).boxed());
     *resp.status_mut() = status;
@@ -795,6 +1069,7 @@ async fn lease_stream(
     let mut granted = json!({
         "event": "granted",
         "id": lease.id(),
+        "resume_token": lease.resume_token(),
         "card": lease.card(),
         "cards": lease.cards(),
         "env": env,
