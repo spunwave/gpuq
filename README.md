@@ -54,8 +54,8 @@ Several people use the machine? Then one gpuq for all of them:
 curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh -s -- --system
 ```
 
-To upgrade, run the same command again. Packages for Debian, Ubuntu, Fedora and openSUSE, Arch,
-Nix, building from source, uninstalling: [docs/install.md](docs/install.md).
+To upgrade, run the same command again. Packages for Debian, Ubuntu, Fedora and openSUSE, Arch
+(AUR), Nix, building from source, uninstalling: [docs/install.md](docs/install.md).
 
 A second `gpuq run` that does not fit next to the first waits in the queue until the card has
 room. To put Ollama, ComfyUI or another server behind gpuq, see

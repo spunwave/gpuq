@@ -89,14 +89,24 @@ Uninstall: `sudo apt remove gpuq` or `sudo dnf remove gpuq`. If you used the use
 
 ## Arch Linux
 
-gpuq is not on the AUR yet. Build the package from this repository:
+gpuq is on the AUR: https://aur.archlinux.org/packages/gpuq
 
 ```sh
-git clone https://github.com/spunwave/gpuq
-cd gpuq/packaging/aur
+yay -S gpuq
+sudo gpuq setup
+```
+
+Without an AUR helper:
+
+```sh
+git clone https://aur.archlinux.org/gpuq.git
+cd gpuq
 makepkg -si
 sudo gpuq setup
 ```
+
+`sudo gpuq setup` starts gpuq for every user, `gpuq setup` without sudo only for you. After an
+upgrade, run it again: it restarts the service with the new version.
 
 ## Nix
 
