@@ -28,6 +28,8 @@ name, sans = Font(MONO, 500), Font(SANS, 600)
 FLOOR, CEIL, LEFT = 512, 128, 640
 gb = lambda n: n * (FLOOR - CEIL) / 24
 GAP = 5
+# x, y, width, height. The ring of the bird stands on the baseline of the name and is as high as its x.
+LOCKUP, BIRD = (60, 56, 268, 54.1), (60, 152, 130.2, 208)
 
 
 def block(x1, x2, low, size, fill, on, label):
@@ -39,12 +41,12 @@ def block(x1, x2, low, size, fill, on, label):
             f'<path {on} transform="translate({x:.1f} {y + h / 2 + 12:.1f})" d="{d}"/>')
 
 
-def logo(file, theme):
+def logo(file, theme, x, y, w, h):
     """The logo as it is, shown in one theme."""
     svg = (HERE / file).read_text().replace('gap', f'gap-{theme}')
     box = re.search(r'viewBox="([^"]+)"', svg)[1]
     inner = re.sub(r'^.*?<svg[^>]*>|</svg>\s*$', '', svg, flags=re.S)
-    return f'<svg class="{theme}" x="60" y="56" width="268" height="54.1" viewBox="{box}">{inner}</svg>'
+    return f'<svg class="{theme}" x="{x}" y="{y}" width="{w}" height="{h}" viewBox="{box}">{inner}</svg>'
 
 
 def style(i):
@@ -67,9 +69,11 @@ svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewB
 <mask id="m"><rect width="{W}" height="{H}" fill="url(#f)"/></mask></defs>
 <g clip-path="url(#c)"><rect class="bg" width="{W}" height="{H}"/>
 <rect width="{W}" height="{H}" fill="url(#d)" mask="url(#m)"/>
-{logo('spunwave-lockup.svg', 'light')}
-{logo('spunwave-lockup-white.svg', 'dark')}
-{text(name, 'gpuq', 232, 46, 316, -.055)}
+{logo('spunwave-lockup.svg', 'light', *LOCKUP)}
+{logo('spunwave-lockup-white.svg', 'dark', *LOCKUP)}
+{logo('gpuq-mark.svg', 'light', *BIRD)}
+{logo('gpuq-mark-dark.svg', 'dark', *BIRD)}
+{text(name, 'gpuq', 157, 218, 293, -.055)}
 {text(sans, 'Share your GPUs without', 44, 60, 436, -.02)}
 {text(sans, 'running out of VRAM.', 44, 60, 488, -.02)}
 {block(LEFT, 868, 0, 17, fill(LAGOON), fill('#fff'), 'Ollama')}
