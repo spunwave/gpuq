@@ -1,10 +1,18 @@
-# gpuq
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/cover-dark.svg">
+    <img src="docs/readme/cover.svg" width="100%" alt="gpuq by spunwave: share your GPUs without running out of VRAM. On a 24 GB GPU, ComfyUI does not fit next to Ollama, so it waits. Then it runs next to Blender.">
+  </picture>
+</p>
+
+![gpuq top in a terminal: two GPUs with their VRAM bars, the running jobs, the ones that wait and why, and the latest events. The model is unloaded for two jobs, then loaded again.](docs/readme/top.svg)
 
 [![CI status](https://github.com/spunwave/gpuq/actions/workflows/ci.yml/badge.svg)](https://github.com/spunwave/gpuq/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
 gpuq lets several programs share your GPUs without running out of VRAM: it queues jobs,
-unloads LLM models and stops services until there is room.
+unloads LLM models and stops services until there is room. The terminal above is `gpuq top`:
+what runs on each card, what waits, and why.
 
 ![Without gpuq, every program grabs the GPU and one runs out of memory. With gpuq, programs queue by priority class and each gets a card when there is room.](docs/overview.svg)
 
