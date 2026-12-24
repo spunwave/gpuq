@@ -12,6 +12,6 @@ pkgbase = gpuq
 	options = !lto
 	backup = etc/gpuq/config.toml
 	source = gpuq-0.6.0.tar.gz::https://github.com/spunwave/gpuq/archive/refs/tags/v0.6.0.tar.gz
-	sha256sums = TODO-fill-after-the-v0.6.0-tag
+	sha256sums = b36e6bd5db3bbbdbbe4f80601372d8a8c038b0e5c3531ec3cc7f9a570e468bbc
 
 pkgname = gpuq
