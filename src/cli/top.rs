@@ -767,20 +767,25 @@ impl App {
             Span::from(format!("   {}", self.addr)).dark_gray(),
             "   state ".dark_gray(),
             Span::from(s(st, "state").to_owned()).bold(),
-            "   LLM ".dark_gray(),
-            Span::from(format!(
-                "{} in flight, idle {}",
-                n(st, "inflight_llm"),
-                age(n(st, "llm_idle_s"))
-            )),
         ]);
+        let llm = has_llm(st);
+        if llm {
+            first.extend([
+                "   LLM ".dark_gray(),
+                Span::from(format!(
+                    "{} in flight, idle {}",
+                    n(st, "inflight_llm"),
+                    age(n(st, "llm_idle_s"))
+                )),
+            ]);
+        }
         let mut second: Vec<Span> = Vec::new();
         if let Some(e) = &self.err {
             second.push(Span::from(format!("{e}   ")).red());
         }
-        if let Some(Value::String(e)) = st.get("backend") {
+        if let (true, Some(Value::String(e))) = (llm, st.get("backend")) {
             second.push(Span::from(format!("backend: {e}")).red());
-        } else if let Some(b) = st.get("backend") {
+        } else if let (true, Some(b)) = (llm, st.get("backend")) {
             if let Some(models) = b.get("models").and_then(Value::as_array) {
                 let list: Vec<String> = models.iter().map(model_line).collect();
                 let text = if list.is_empty() {
@@ -1074,6 +1079,14 @@ fn lease_mib(vram: &str, total: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether gpuq runs an LLM backend (`[llm] backend = "none"` does not).
+fn has_llm(st: &Value) -> bool {
+    st.get("backend")
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+        != Some("none")
+}
+
 /// Lease colors: blue, orange, orchid, teal, purple. Neighbors differ most, since a taken
 /// color passes to the next one. None is green, yellow or red, which say how full a card is.
 const LEASE_COLORS: [Color; 5] = [
@@ -1115,7 +1128,7 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value, colors: &HashMap<&str, Colo
         let state = s(c, "state");
         let mut about = vec![state];
         // The LLM's own card, while jobs hold it.
-        if c.get("llm").and_then(Value::as_bool) == Some(true) && state != "llm" {
+        if c.get("llm").and_then(Value::as_bool) == Some(true) && state != "llm" && has_llm(st) {
             about.push("LLM card");
         }
         about.push(s(c, "device"));
@@ -1449,6 +1462,25 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("grant L1-2 realtime/promo"), "{out}");
+    }
+
+    #[test]
+    fn no_llm_talk_without_an_llm_backend() {
+        let mut st = status();
+        st["backend"] = json!({"kind": "none", "models": []});
+        let mut a = App::new("127.0.0.1:9390");
+        a.update(Ok(st));
+        let out = screen(&a);
+        assert!(!out.contains("LLM"), "{out}");
+        assert!(!out.contains("backend"), "{out}");
+        // With a backend, its models and the LLM's card are shown.
+        let mut st = status();
+        st["backend"] =
+            json!({"kind": "llama-swap", "models": [{"model": "qwen", "state": "ready"}]});
+        a.update(Ok(st));
+        let out = screen(&a);
+        assert!(out.contains("backend qwen (ready)"), "{out}");
+        assert!(out.contains("LLM card"), "{out}");
     }
 
     #[test]
