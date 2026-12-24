@@ -3,9 +3,11 @@
 
 //! `gpuq top` on a real pseudo-terminal: it ends when told to or when the terminal is gone.
 
+mod support_pty;
+
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -13,32 +15,7 @@ use std::time::{Duration, Instant};
 use nix::libc;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-
-/// The two ends of a new 100x30 pseudo-terminal: ours and the program's.
-fn pty() -> (File, File) {
-    let (mut ours, mut theirs) = (0, 0);
-    let size = libc::winsize {
-        ws_row: 30,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: openpty fills in the two descriptors, which nothing else owns.
-    unsafe {
-        let ok = libc::openpty(
-            &mut ours,
-            &mut theirs,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &size as *const _ as *mut _,
-        );
-        assert_eq!(ok, 0, "{}", std::io::Error::last_os_error());
-        for fd in [ours, theirs] {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        (File::from_raw_fd(ours), File::from_raw_fd(theirs))
-    }
-}
+use support_pty::pty;
 
 /// `gpuq top` with `tty` as its terminal, in a session of its own when `session`. No gpuq
 /// listens on the address.
@@ -115,7 +92,7 @@ fn signals_end_it_and_give_the_terminal_back() {
         Signal::SIGHUP,
         Signal::SIGQUIT,
     ] {
-        let (mut ours, theirs) = pty();
+        let (mut ours, theirs) = pty(100);
         let before = modes(&theirs);
         let mut child = top(&theirs, true);
         read_until(&mut ours, "Retrying");
@@ -131,7 +108,7 @@ fn signals_end_it_and_give_the_terminal_back() {
 #[test]
 fn a_closed_terminal_ends_it() {
     for session in [true, false] {
-        let (mut ours, theirs) = pty();
+        let (mut ours, theirs) = pty(100);
         let mut child = top(&theirs, session);
         read_until(&mut ours, "Retrying");
         drop((ours, theirs));

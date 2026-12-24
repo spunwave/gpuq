@@ -7,6 +7,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `gpuq --version` in a terminal shows the gpuq flamingo beside the version. In a pipe or a file,
+  and in a terminal that is narrow, is `dumb` or has no UTF-8 locale, it is still the one line.
+  `NO_COLOR` is respected.
+
+### Changed
+
+- The q of gpuq in the header of `gpuq top` is coral, the color of the logo.
+
 ## [0.6.1] - 2026-12-24
 
 Fixes for the first days of 0.6.0, and one new option: dropping a queued job without touching a
