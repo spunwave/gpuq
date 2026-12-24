@@ -19,6 +19,7 @@
 
 #[macro_use]
 mod out;
+mod bird;
 mod client;
 mod daemon;
 mod desktop;
@@ -166,7 +167,15 @@ pub fn command() -> clap::Command {
 }
 
 pub fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        if e.kind() == clap::error::ErrorKind::DisplayVersion {
+            if let Some(bird) = bird::greeting(e.to_string().trim_end()) {
+                let _ = std::io::stdout().write_all(bird.as_bytes());
+                std::process::exit(0);
+            }
+        }
+        e.exit()
+    });
     let api = cli
         .api
         .or_else(|| std::env::var("GPUQ_API").ok().filter(|v| !v.is_empty()))

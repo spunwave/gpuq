@@ -25,10 +25,10 @@ use ratatui::{DefaultTerminal, Frame};
 use serde_json::{json, Value};
 
 use super::client::{self, ClientError};
-use super::say;
 use super::status::{
     age, arr, clock, explain, hold_line, immich_line, model_line, n, procs_text, s,
 };
+use super::{bird, say};
 use crate::text::unsafe_char;
 
 /// How long one request may take before the screen says gpuq does not answer.
@@ -428,6 +428,8 @@ struct App {
     popup: Option<Popup>,
     /// The answer to the last request, and whether it is an error.
     note: Option<(String, bool)>,
+    /// The color of the q in the name.
+    coral: Color,
 }
 
 impl App {
@@ -441,6 +443,7 @@ impl App {
             sel: [0; 3],
             popup: None,
             note: None,
+            coral: bird::coral(),
         }
     }
 
@@ -749,7 +752,9 @@ impl App {
             None => vec![Span::from(format!("● live {at}")).green()],
         };
         first.extend([
-            Span::from(format!("   gpuq {}", s(st, "version"))).bold(),
+            "   gpu".bold(),
+            "q".bold().fg(self.coral),
+            Span::from(format!(" {}", s(st, "version"))).bold(),
             Span::from(format!("   {}", self.addr)).dark_gray(),
             "   state ".dark_gray(),
             Span::from(s(st, "state").to_owned()).bold(),
@@ -1374,6 +1379,7 @@ fn hold_body(input: &str) -> Option<Value> {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
     use ratatui::Terminal;
 
     fn status() -> Value {
@@ -1482,6 +1488,32 @@ mod tests {
         let row = buf.content[w * y..w * (y + 1)].to_vec();
         let text = row.iter().map(|c| c.symbol()).collect();
         (row, text)
+    }
+
+    #[test]
+    fn the_q_of_the_name_is_coral_at_every_width() {
+        let mut a = app();
+        for color in [
+            Color::Rgb(0xE5, 0x53, 0x4B),
+            Color::Indexed(167),
+            Color::Reset,
+        ] {
+            a.coral = color;
+            for w in [40, 80, 119, 120, 200] {
+                let mut t = Terminal::new(TestBackend::new(w, 30)).unwrap();
+                t.draw(|f| a.draw(f)).unwrap();
+                let (row, text) = line_of(t.backend().buffer(), 0);
+                let start = text.find("   gpuq 0.4.1").expect(&text);
+                let start = text[..start].chars().count() + 3;
+                let name: Vec<Color> = row[start..start + 10].iter().map(|c| c.fg).collect();
+                let mut want = [Color::Reset; 10];
+                want[3] = color;
+                assert_eq!(name, want, "{w} columns");
+                assert!(row[start..start + 10]
+                    .iter()
+                    .all(|c| c.modifier.contains(Modifier::BOLD)));
+            }
+        }
     }
 
     #[test]
