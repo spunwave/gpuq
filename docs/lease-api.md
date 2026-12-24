@@ -102,7 +102,7 @@ Apart from `revoked`, there is no terminal event. The stream just stays open.
 |---|---|
 | `GET /status` | JSON: arbiter state, leases, queue, `cards` (one entry per card: `name`, `device`, `state`, `llm`, `vram`), `llm_cards` (the cards the LLM holds now) and `backend` (`kind`, `models` with `state`). The top-level `state`, `device` and `vram` are the primary card's. Each lease has `card` (names joined with commas) and `cards`; each queue entry has a `card`: a name, a comma list, `any`, or `any N` for N cards. |
 | `GET /healthz` | `ok` |
-| `POST /release` | `{"id": "<lease id or name>"}`: end that lease (its client gets `revoked`), or drop a queued job by name. `{"ok": true, "message": ...}`, or 404 with `error`. `{"owner": NAME}`: end NAME's hold (or its lease); nothing held is also `ok`. |
+| `POST /release` | `{"id": "<lease id or name>"}`: end that lease (its client gets `revoked`), or drop a queued job by name. With a running and a queued job of the same name, the running one ends and the queued one stays. `{"queued": NAME}` (0.6.1 and later; older daemons answer 400): drop the queued job NAME and never end a lease, 404 when none is queued. `{"ok": true, "message": ...}`, or 404 with `error`. `{"owner": NAME}`: end NAME's hold (or its lease); nothing held is also `ok`. |
 | `POST /hold` | A lease the daemon holds itself: the `/lease` fields (`class`, `name` = the owner, `vram`, card fields) and optionally `pid`. With `pid`, it lasts exactly as long as that process (watched by pidfd); without, until `POST /release {"owner"}`. Answers within about 2 s: `{"ok": true, "state": "granted"|"queued", "why", "new", "hold"}`; asking again for the same owner and class is harmless (`"new": false`). 409 when refused (`"denied": true` for a holder's `deny`). |
 | `POST /reload` | Re-read the config file (same as SIGHUP). Classes, `[class.*]` rules and the scheduling settings of `[llm]` apply at once; the message names changed sections that need a restart. 409 with `error` when the new file is invalid (the running config stays). |
 | `GET /procs` | On demand only: for each card, the processes with VRAM on it (`pid`, `comm`, `cmdline`, `vram_mib`, ...) and `lease`: the lease (`id class/name`) whose `pid` is the process or one of its ancestors, or null. Without `[api] procs_elevate` gpuq sees only its own user's processes. |
@@ -148,6 +148,11 @@ curl -s http://127.0.0.1:9390/status
 curl -s -X POST http://127.0.0.1:9390/release \
   -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
   -d '{"id":"my-job"}'
+
+# Drop the queued job only, even when a running one has the same name
+curl -s -X POST http://127.0.0.1:9390/release \
+  -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"queued":"my-job"}'
 ```
 
 `-N` turns off curl's output buffering, so you see events as they happen.

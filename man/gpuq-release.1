@@ -8,11 +8,13 @@ gpuq\-release \- End someone\*(Aqs lease (by lease id, or by name when only one 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH SYNOPSIS
-\fBgpuq release\fR [\fB\-\-api\fR] [\fB\-\-owner\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fILEASE\fR] 
+\fBgpuq release\fR [\fB\-\-api\fR] [\fB\-\-queued\fR] [\fB\-\-owner\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fILEASE\fR] 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
-End someone\*(Aqs lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its `gpuq run` asks the job to stop
+End someone\*(Aqs lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its `gpuq run` asks the job to stop.
+.PP
+When a running and a queued job have the same name, the running one ends and the queued one stays; \-\-queued drops the queued one instead.
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH OPTIONS
@@ -20,11 +22,14 @@ End someone\*(Aqs lease (by lease id, or by name when only one lease has it), or
 \fB\-\-api\fR \fI<HOST:PORT>\fR
 Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)
 .TP
+\fB\-\-queued\fR \fI<NAME>\fR
+Drop the queued job NAME. Never ends a running job, even one with the same name
+.TP
 \fB\-\-owner\fR \fI<NAME>\fR
 End whatever NAME holds (a `gpuq hold \-\-owner NAME`, or the lease named NAME). Nothing held is not an error
 .TP
 \fB\-h\fR, \fB\-\-help\fR
-Print help
+Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
 [\fILEASE\fR]
 Lease id (from `gpuq status`) or name

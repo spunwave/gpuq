@@ -135,7 +135,7 @@ gpuq status          show the current lease holders and the queue (--json: stabl
 gpuq top             the same, live in the terminal; end leases, hold the card, list processes
 gpuq why ID|NAME     what a lease holds or a queued job waits for, and why
 gpuq procs           processes using VRAM on each card, and their lease (or none)
-gpuq release ID|NAME end someone's lease, or drop a queued job
+gpuq release ID|NAME end someone's lease, or drop a queued job (--queued NAME: only that)
 gpuq reload          re-read the config without a restart (also on SIGHUP)
 gpuq hold            hold the GPU until interrupted
 gpuq hold -- CMD     run CMD and hold the GPU exactly as long as it lives

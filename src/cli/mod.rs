@@ -105,10 +105,19 @@ enum Cmd {
     Hold(run::HoldArgs),
     /// End someone's lease (by lease id, or by name when only one lease has it), or drop a
     /// queued job by name. Its `gpuq run` asks the job to stop.
+    ///
+    /// When a running and a queued job have the same name, the running one ends and the queued
+    /// one stays; --queued drops the queued one instead.
     Release {
         /// Lease id (from `gpuq status`) or name.
-        #[arg(required_unless_present = "owner", conflicts_with = "owner")]
+        #[arg(
+            required_unless_present_any = ["owner", "queued"],
+            conflicts_with_all = ["owner", "queued"]
+        )]
         lease: Option<String>,
+        /// Drop the queued job NAME. Never ends a running job, even one with the same name.
+        #[arg(long, value_name = "NAME", conflicts_with = "owner")]
+        queued: Option<String>,
         /// End whatever NAME holds (a `gpuq hold --owner NAME`, or the lease named NAME).
         /// Nothing held is not an error.
         #[arg(long, value_name = "NAME")]
@@ -169,14 +178,15 @@ pub fn main() -> ExitCode {
         Cmd::Status { json } => block_on(status::status(&api, json)),
         Cmd::Run(args) => block_on(run::run(&api, args)),
         Cmd::Hold(args) => block_on(run::hold(&api, args)),
-        Cmd::Release { lease, owner } => block_on(simple(
-            &api,
-            "/release",
-            match owner {
-                Some(o) => json!({ "owner": o }),
-                None => json!({ "id": lease }),
-            },
-        )),
+        Cmd::Release {
+            lease,
+            owner,
+            queued,
+        } => match (owner, queued) {
+            (Some(o), _) => block_on(simple(&api, "/release", json!({ "owner": o }))),
+            (_, Some(q)) => block_on(release_queued(&api, &q)),
+            _ => block_on(simple(&api, "/release", json!({ "id": lease }))),
+        },
         Cmd::Reload => block_on(simple(&api, "/reload", json!({}))),
         Cmd::Why { who } => block_on(status::why(&api, &who)),
         Cmd::Procs { json } => block_on(status::procs(&api, json)),
@@ -205,7 +215,19 @@ fn block_on(fut: impl std::future::Future<Output = ExitCode>) -> ExitCode {
 
 /// POST a small request and print its `message`, or its error.
 async fn simple(addr: &str, path: &str, body: serde_json::Value) -> ExitCode {
-    match client::post_json(addr, path, &body).await {
+    said(addr, client::post_json(addr, path, &body).await)
+}
+
+/// `gpuq release --queued NAME`.
+async fn release_queued(addr: &str, name: &str) -> ExitCode {
+    said(addr, client::drop_queued(addr, name).await)
+}
+
+fn said(
+    addr: &str,
+    reply: Result<(hyper::StatusCode, serde_json::Value), client::ClientError>,
+) -> ExitCode {
+    match reply {
         Ok((_, v)) if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
             outln!(
                 "{}",

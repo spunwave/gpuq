@@ -7,11 +7,13 @@
 //! into the same requests the other client commands send.
 use std::cell::Cell as StdCell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use hyper::StatusCode;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen};
 use ratatui::crossterm::{cursor, execute};
@@ -244,7 +246,15 @@ async fn get(addr: &str, path: &str) -> Result<Value, String> {
 
 /// POST and return gpuq's message, or its error.
 async fn post(addr: &str, path: &str, body: &Value) -> Result<String, String> {
-    match tokio::time::timeout(TIMEOUT, client::post_json(addr, path, body)).await {
+    answer(addr, client::post_json(addr, path, body)).await
+}
+
+/// The message in the reply to a POST, or its error.
+async fn answer(
+    addr: &str,
+    reply: impl Future<Output = Result<(StatusCode, Value), ClientError>>,
+) -> Result<String, String> {
+    match tokio::time::timeout(TIMEOUT, reply).await {
         Ok(Ok((_, v))) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
             if let Some(m) = v.get("message").and_then(Value::as_str) {
                 return Ok(m.to_owned());
@@ -288,12 +298,9 @@ async fn perform(addr: &str, req: &Req) -> Result<Done, String> {
             ))
         }
         Req::Release(body) => post(addr, "/release", body).await.map(Done::Note),
-        Req::Drop(name) => {
-            still_queued(&get(addr, "/status").await?, name)?;
-            post(addr, "/release", &json!({ "id": name }))
-                .await
-                .map(Done::Note)
-        }
+        Req::Drop(name) => answer(addr, client::drop_queued(addr, name))
+            .await
+            .map(Done::Note),
         Req::EndHold(owner) => {
             still_held(&get(addr, "/status").await?, owner)?;
             post(addr, "/release", &json!({ "owner": owner }))
@@ -302,28 +309,6 @@ async fn perform(addr: &str, req: &Req) -> Result<Done, String> {
         }
         Req::Hold(body) => post(addr, "/hold", body).await.map(Done::Note),
         Req::Reload => post(addr, "/reload", &json!({})).await.map(Done::Note),
-    }
-}
-
-/// Whether `POST /release` would drop the queued job `name`. It looks for a lease of that name
-/// first, so with one there it would end a running job instead.
-fn still_queued(st: &Value, name: &str) -> Result<(), String> {
-    if let Some(l) = arr(st, "leases")
-        .iter()
-        .find(|l| s(l, "id") == name || s(l, "name") == name)
-    {
-        return Err(format!(
-            "not dropped: lease {} is also named {name}, and gpuq would end that one",
-            s(l, "id")
-        ));
-    }
-    if arr(st, "queue")
-        .iter()
-        .any(|w| s(w, "kind") != "llm" && s(w, "name") == name)
-    {
-        Ok(())
-    } else {
-        Err(format!("{name} is not queued any more"))
     }
 }
 
@@ -1665,16 +1650,8 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_job_is_not_dropped_by_ending_its_namesake() {
+    fn a_lease_is_not_ended_once_the_hold_of_its_name_is_gone() {
         let mut st = status();
-        assert_eq!(still_queued(&st, "render"), Ok(()));
-        assert!(still_queued(&st, "nobody")
-            .unwrap_err()
-            .contains("not queued any more"));
-        // POST /release would take the running lease of that name.
-        st["leases"][0]["name"] = json!("render");
-        assert!(still_queued(&st, "render").unwrap_err().contains("L1-1"));
-        // Nor is a lease ended once the hold of that name is gone.
         assert_eq!(still_held(&st, "steam"), Ok(()));
         st["holds"] = json!([]);
         assert!(still_held(&st, "steam").is_err());

@@ -794,6 +794,54 @@ async fn a_job_outlives_the_log_gpuq_run_writes_to() {
 }
 
 #[tokio::test]
+async fn release_queued_drops_the_queued_namesake() {
+    let api = api().await;
+    let job = |script: &str| {
+        let args = ["run", "--name", "train", "--", "sh", "-c", script];
+        gpuq(api.addr, &args).spawn().unwrap()
+    };
+    let mut running = job("sleep 30");
+    assert!(status_within(&api.rig, Duration::from_secs(5), |s| s.leases.len() == 1).await);
+    let queued = job("exit 0");
+    assert!(status_within(&api.rig, Duration::from_secs(5), |s| s.queue.len() == 1).await);
+    let d = run(api.addr, &["release", "--queued", "train"]).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.out.contains("cancelled queued"), "{}", d.out);
+    assert_ne!(finish(queued).await.rc, 0);
+    assert_eq!(api.rig.status().await.leases.len(), 1);
+    assert!(running.try_wait().unwrap().is_none(), "still running");
+    let d = run(api.addr, &["release", "--queued", "train"]).await;
+    assert_eq!(d.rc, 1, "{}", d.out);
+    assert!(d.err.contains("no queued job"), "{}", d.err);
+    for args in [
+        &["release", "train", "--queued", "train"][..],
+        &["release", "--owner", "train", "--queued", "train"],
+        &["release"],
+    ] {
+        assert_eq!(run(api.addr, args).await.rc, 2, "{args:?}");
+    }
+}
+
+/// What gpuq 0.6.0 answers to a body without `id` and `owner`.
+#[tokio::test]
+async fn release_queued_says_that_the_daemon_is_too_old() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = old.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut c, _) = old.accept().await.unwrap();
+        let _ = c.read(&mut [0; 4096]).await;
+        let body = r#"{"error":"body must be {\"id\": \"<lease id or name>\"}"}"#;
+        let len = body.len();
+        let reply = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {len}\r\n\r\n{body}");
+        c.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let d = run(addr, &["release", "--queued", "train"]).await;
+    assert_eq!(d.rc, 1, "{}", d.out);
+    assert!(d.err.contains("older than 0.6.1"), "{}", d.err);
+}
+
+#[tokio::test]
 async fn control_characters_in_names_do_not_reach_the_terminal() {
     let api = api().await;
     let evil = "a\x1b]0;owned\x07\u{9b}31m\u{202e}b\nlease x";

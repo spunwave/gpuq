@@ -448,7 +448,8 @@ impl Api {
         json_resp(StatusCode::OK, found)
     }
 
-    /// `POST /release` with `{"id": "<lease id or name>"}`.
+    /// `POST /release` with `{"id": "<lease id or name>"}`, `{"owner": NAME}` or
+    /// `{"queued": NAME}`.
     async fn release(&self, req: Request<Incoming>) -> Response<RespBody> {
         let raw = match Limited::new(req.into_body(), MAX_REQUEST).collect().await {
             Ok(c) => c.to_bytes(),
@@ -456,21 +457,34 @@ impl Api {
         };
         let body = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
         // Names are kept as `one_line`, so what is asked for is compared as that too.
-        if let Some(owner) = body
-            .get("owner")
-            .and_then(Value::as_str)
-            .filter(|o| !o.is_empty())
-        {
-            return self.release_owner(&one_line(owner)).await;
-        }
-        let who = body.get("id").and_then(Value::as_str).map(one_line);
-        let Some(who) = who.filter(|w| !w.is_empty()) else {
+        let name = |key: &str| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .map(one_line)
+                .filter(|n| !n.is_empty())
+        };
+        let given = |key: &str| body.get(key).is_some_and(|v| !v.is_null());
+        let result = if given("queued") {
+            // Anything unclear is refused: it must not end a running job instead.
+            let alone = !given("id") && !given("owner");
+            let Some(name) = name("queued").filter(|_| alone) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "\"queued\" must be the name of a queued job, without \"id\" or \"owner\""}),
+                );
+            };
+            self.arbiter.drop_queued(&name).await
+        } else if let Some(owner) = name("owner") {
+            return self.release_owner(&owner).await;
+        } else if let Some(who) = name("id") {
+            self.arbiter.release(&who).await
+        } else {
             return json_resp(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "body must be {\"id\": \"<lease id or name>\"}"}),
             );
         };
-        match self.arbiter.release(&who).await {
+        match result {
             Ok(Ok(msg)) => json_resp(StatusCode::OK, json!({"ok": true, "message": msg})),
             Ok(Err(e)) => json_resp(StatusCode::NOT_FOUND, json!({"ok": false, "error": e})),
             Err(e) => json_resp(

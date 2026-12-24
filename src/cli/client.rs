@@ -197,6 +197,24 @@ pub async fn post_json(
     }
 }
 
+/// `POST /release {"queued": NAME}`: drop the queued job of this name. A daemon from before
+/// 0.6.1 refuses the request, so it cannot end a running job of the same name instead.
+pub async fn drop_queued(addr: &str, name: &str) -> Result<(StatusCode, Value), ClientError> {
+    let reply = post_json(addr, "/release", &serde_json::json!({ "queued": name })).await?;
+    let old = reply.0 == StatusCode::BAD_REQUEST
+        && reply.1["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("body must be {\"id\""));
+    if old {
+        return Err(ClientError::Refused(
+            "the running gpuq daemon is older than 0.6.1 and cannot drop only the queued job; \
+             restart it with this version"
+                .into(),
+        ));
+    }
+    Ok(reply)
+}
+
 /// An open `POST /lease` response. Dropping it closes the connection and so the lease.
 pub struct LeaseStream {
     resp: Response,

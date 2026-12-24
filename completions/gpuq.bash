@@ -672,12 +672,16 @@ _gpuq() {
             return 0
             ;;
         gpuq__release)
-            opts="-h --owner --api --help [LEASE]"
+            opts="-h --queued --owner --api --help [LEASE]"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --queued)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --owner)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
