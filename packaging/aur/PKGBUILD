@@ -11,8 +11,7 @@ makedepends=(cargo)
 backup=('etc/gpuq/config.toml')
 options=('!lto')  # makepkg's LTO flags break ring's assembly at link time
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Fill in after the v0.6.1 tag exists (packaging/README.md, release checklist step 3).
-sha256sums=('TODO-fill-after-the-v0.6.1-tag')
+sha256sums=('2fb79945bde96d76429080d1602b16259c37ffb338733d4844211e6bed1a63af')
 
 prepare() {
   cd "$pkgname-$pkgver"
