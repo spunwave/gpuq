@@ -1,3 +1,10 @@
+gpuq (0.6.1-1~noble1) noble; urgency=medium
+
+  * New upstream release: gpuq release --queued, no panic when the output is cut off,
+    no control characters from job names in the terminal, updated dependencies.
+
+ -- spunwave <contact@spunwave.com>  Thu, 24 Dec 2026 21:00:00 +0100
+
 gpuq (0.6.0-1~noble1) noble; urgency=medium
 
   * New upstream release: gpuq setup and gpuq top.

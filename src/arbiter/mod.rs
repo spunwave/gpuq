@@ -738,6 +738,8 @@ enum Msg {
     Release(String),
     /// `gpuq release <id|name>`.
     Revoke(String, oneshot::Sender<Result<String, String>>),
+    /// `gpuq release --queued <name>`.
+    DropQueued(String, oneshot::Sender<Result<String, String>>),
     /// Whether a lease or LLM request of this class is refused now (`deny`), and why.
     Denied(String, oneshot::Sender<Option<String>>),
     /// Whether a lease request's VRAM can fit on the card(s) it selects.
@@ -1025,6 +1027,13 @@ impl Handle {
     pub async fn release(&self, who: &str) -> Result<Result<String, String>, ArbiterError> {
         let (reply, rx) = oneshot::channel();
         self.send(Msg::Revoke(who.to_owned(), reply))?;
+        rx.await.map_err(|_| ArbiterError::Closed)
+    }
+
+    /// Drop a queued job by name. A lease of the same name goes on.
+    pub async fn drop_queued(&self, name: &str) -> Result<Result<String, String>, ArbiterError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Msg::DropQueued(name.to_owned(), reply))?;
         rx.await.map_err(|_| ArbiterError::Closed)
     }
 

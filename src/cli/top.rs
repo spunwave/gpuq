@@ -7,11 +7,13 @@
 //! into the same requests the other client commands send.
 use std::cell::Cell as StdCell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use hyper::StatusCode;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen};
 use ratatui::crossterm::{cursor, execute};
@@ -27,6 +29,7 @@ use super::say;
 use super::status::{
     age, arr, clock, explain, hold_line, immich_line, model_line, n, procs_text, s,
 };
+use crate::text::unsafe_char;
 
 /// How long one request may take before the screen says gpuq does not answer.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -243,7 +246,15 @@ async fn get(addr: &str, path: &str) -> Result<Value, String> {
 
 /// POST and return gpuq's message, or its error.
 async fn post(addr: &str, path: &str, body: &Value) -> Result<String, String> {
-    match tokio::time::timeout(TIMEOUT, client::post_json(addr, path, body)).await {
+    answer(addr, client::post_json(addr, path, body)).await
+}
+
+/// The message in the reply to a POST, or its error.
+async fn answer(
+    addr: &str,
+    reply: impl Future<Output = Result<(StatusCode, Value), ClientError>>,
+) -> Result<String, String> {
+    match tokio::time::timeout(TIMEOUT, reply).await {
         Ok(Ok((_, v))) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
             if let Some(m) = v.get("message").and_then(Value::as_str) {
                 return Ok(m.to_owned());
@@ -287,12 +298,9 @@ async fn perform(addr: &str, req: &Req) -> Result<Done, String> {
             ))
         }
         Req::Release(body) => post(addr, "/release", body).await.map(Done::Note),
-        Req::Drop(name) => {
-            still_queued(&get(addr, "/status").await?, name)?;
-            post(addr, "/release", &json!({ "id": name }))
-                .await
-                .map(Done::Note)
-        }
+        Req::Drop(name) => answer(addr, client::drop_queued(addr, name))
+            .await
+            .map(Done::Note),
         Req::EndHold(owner) => {
             still_held(&get(addr, "/status").await?, owner)?;
             post(addr, "/release", &json!({ "owner": owner }))
@@ -301,28 +309,6 @@ async fn perform(addr: &str, req: &Req) -> Result<Done, String> {
         }
         Req::Hold(body) => post(addr, "/hold", body).await.map(Done::Note),
         Req::Reload => post(addr, "/reload", &json!({})).await.map(Done::Note),
-    }
-}
-
-/// Whether `POST /release` would drop the queued job `name`. It looks for a lease of that name
-/// first, so with one there it would end a running job instead.
-fn still_queued(st: &Value, name: &str) -> Result<(), String> {
-    if let Some(l) = arr(st, "leases")
-        .iter()
-        .find(|l| s(l, "id") == name || s(l, "name") == name)
-    {
-        return Err(format!(
-            "not dropped: lease {} is also named {name}, and gpuq would end that one",
-            s(l, "id")
-        ));
-    }
-    if arr(st, "queue")
-        .iter()
-        .any(|w| s(w, "kind") != "llm" && s(w, "name") == name)
-    {
-        Ok(())
-    } else {
-        Err(format!("{name} is not queued any more"))
     }
 }
 
@@ -767,20 +753,25 @@ impl App {
             Span::from(format!("   {}", self.addr)).dark_gray(),
             "   state ".dark_gray(),
             Span::from(s(st, "state").to_owned()).bold(),
-            "   LLM ".dark_gray(),
-            Span::from(format!(
-                "{} in flight, idle {}",
-                n(st, "inflight_llm"),
-                age(n(st, "llm_idle_s"))
-            )),
         ]);
+        let llm = has_llm(st);
+        if llm {
+            first.extend([
+                "   LLM ".dark_gray(),
+                Span::from(format!(
+                    "{} in flight, idle {}",
+                    n(st, "inflight_llm"),
+                    age(n(st, "llm_idle_s"))
+                )),
+            ]);
+        }
         let mut second: Vec<Span> = Vec::new();
         if let Some(e) = &self.err {
             second.push(Span::from(format!("{e}   ")).red());
         }
-        if let Some(Value::String(e)) = st.get("backend") {
+        if let (true, Some(Value::String(e))) = (llm, st.get("backend")) {
             second.push(Span::from(format!("backend: {e}")).red());
-        } else if let Some(b) = st.get("backend") {
+        } else if let (true, Some(b)) = (llm, st.get("backend")) {
             if let Some(models) = b.get("models").and_then(Value::as_array) {
                 let list: Vec<String> = models.iter().map(model_line).collect();
                 let text = if list.is_empty() {
@@ -1074,6 +1065,14 @@ fn lease_mib(vram: &str, total: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether gpuq runs an LLM backend (`[llm] backend = "none"` does not).
+fn has_llm(st: &Value) -> bool {
+    st.get("backend")
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+        != Some("none")
+}
+
 /// Lease colors: blue, orange, orchid, teal, purple. Neighbors differ most, since a taken
 /// color passes to the next one. None is green, yellow or red, which say how full a card is.
 const LEASE_COLORS: [Color; 5] = [
@@ -1115,7 +1114,7 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value, colors: &HashMap<&str, Colo
         let state = s(c, "state");
         let mut about = vec![state];
         // The LLM's own card, while jobs hold it.
-        if c.get("llm").and_then(Value::as_bool) == Some(true) && state != "llm" {
+        if c.get("llm").and_then(Value::as_bool) == Some(true) && state != "llm" && has_llm(st) {
             about.push("LLM card");
         }
         about.push(s(c, "device"));
@@ -1362,12 +1361,6 @@ fn wrap(text: &str, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// Control characters, and the marks that reorder text (a name could pose as another).
-fn unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
 /// The `POST /hold` body for `CLASS [VRAM] [OWNER]`; None without a class.
 fn hold_body(input: &str) -> Option<Value> {
     let mut words = input.split_whitespace();
@@ -1449,6 +1442,25 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("grant L1-2 realtime/promo"), "{out}");
+    }
+
+    #[test]
+    fn no_llm_talk_without_an_llm_backend() {
+        let mut st = status();
+        st["backend"] = json!({"kind": "none", "models": []});
+        let mut a = App::new("127.0.0.1:9390");
+        a.update(Ok(st));
+        let out = screen(&a);
+        assert!(!out.contains("LLM"), "{out}");
+        assert!(!out.contains("backend"), "{out}");
+        // With a backend, its models and the LLM's card are shown.
+        let mut st = status();
+        st["backend"] =
+            json!({"kind": "llama-swap", "models": [{"model": "qwen", "state": "ready"}]});
+        a.update(Ok(st));
+        let out = screen(&a);
+        assert!(out.contains("backend qwen (ready)"), "{out}");
+        assert!(out.contains("LLM card"), "{out}");
     }
 
     #[test]
@@ -1638,16 +1650,8 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_job_is_not_dropped_by_ending_its_namesake() {
+    fn a_lease_is_not_ended_once_the_hold_of_its_name_is_gone() {
         let mut st = status();
-        assert_eq!(still_queued(&st, "render"), Ok(()));
-        assert!(still_queued(&st, "nobody")
-            .unwrap_err()
-            .contains("not queued any more"));
-        // POST /release would take the running lease of that name.
-        st["leases"][0]["name"] = json!("render");
-        assert!(still_queued(&st, "render").unwrap_err().contains("L1-1"));
-        // Nor is a lease ended once the hold of that name is gone.
         assert_eq!(still_held(&st, "steam"), Ok(()));
         st["holds"] = json!([]);
         assert!(still_held(&st, "steam").is_err());

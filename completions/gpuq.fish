@@ -76,9 +76,10 @@ complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l cards -d 'Hold this m
 complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l until-release -d 'Let gpuq hold the lease itself until `gpuq release --owner NAME`, and return at once (granted or queued). Asking again is harmless'
 complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -s h -l help -d 'Print help'
+complete -c gpuq -n "__fish_gpuq_using_subcommand release" -l queued -d 'Drop the queued job NAME. Never ends a running job, even one with the same name' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand release" -l owner -d 'End whatever NAME holds (a `gpuq hold --owner NAME`, or the lease named NAME). Nothing held is not an error' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand release" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
-complete -c gpuq -n "__fish_gpuq_using_subcommand release" -s h -l help -d 'Print help'
+complete -c gpuq -n "__fish_gpuq_using_subcommand release" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c gpuq -n "__fish_gpuq_using_subcommand procs" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand procs" -l json -d 'Print JSON'
 complete -c gpuq -n "__fish_gpuq_using_subcommand procs" -s h -l help -d 'Print help'

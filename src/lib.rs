@@ -11,6 +11,7 @@ pub mod config;
 pub mod desktop;
 pub mod gate;
 pub mod probe;
+mod text;
 pub mod workload;
 
 /// VRAM amounts are MiB throughout.

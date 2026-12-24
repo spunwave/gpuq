@@ -17,6 +17,8 @@
 //! Clients find the daemon through `GPUQ_API` (default `127.0.0.1:9390`) and exit with 69
 //! when nothing answers there.
 
+#[macro_use]
+mod out;
 mod client;
 mod daemon;
 mod desktop;
@@ -25,6 +27,7 @@ mod setup;
 mod status;
 mod top;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -102,10 +105,19 @@ enum Cmd {
     Hold(run::HoldArgs),
     /// End someone's lease (by lease id, or by name when only one lease has it), or drop a
     /// queued job by name. Its `gpuq run` asks the job to stop.
+    ///
+    /// When a running and a queued job have the same name, the running one ends and the queued
+    /// one stays; --queued drops the queued one instead.
     Release {
         /// Lease id (from `gpuq status`) or name.
-        #[arg(required_unless_present = "owner", conflicts_with = "owner")]
+        #[arg(
+            required_unless_present_any = ["owner", "queued"],
+            conflicts_with_all = ["owner", "queued"]
+        )]
         lease: Option<String>,
+        /// Drop the queued job NAME. Never ends a running job, even one with the same name.
+        #[arg(long, value_name = "NAME", conflicts_with = "owner")]
+        queued: Option<String>,
         /// End whatever NAME holds (a `gpuq hold --owner NAME`, or the lease named NAME).
         /// Nothing held is not an error.
         #[arg(long, value_name = "NAME")]
@@ -159,28 +171,33 @@ pub fn main() -> ExitCode {
         .api
         .or_else(|| std::env::var("GPUQ_API").ok().filter(|v| !v.is_empty()))
         .unwrap_or_else(|| DEFAULT_API.to_owned());
-    match cli.cmd {
+    let code = match cli.cmd {
         Cmd::Setup(args) => setup::setup(args),
         Cmd::Daemon { config, verbose } => daemon::run_daemon(config, verbose),
         Cmd::CheckConfig { config, strict } => daemon::check_config(config, strict),
         Cmd::Status { json } => block_on(status::status(&api, json)),
         Cmd::Run(args) => block_on(run::run(&api, args)),
         Cmd::Hold(args) => block_on(run::hold(&api, args)),
-        Cmd::Release { lease, owner } => block_on(simple(
-            &api,
-            "/release",
-            match owner {
-                Some(o) => json!({ "owner": o }),
-                None => json!({ "id": lease }),
-            },
-        )),
+        Cmd::Release {
+            lease,
+            owner,
+            queued,
+        } => match (owner, queued) {
+            (Some(o), _) => block_on(simple(&api, "/release", json!({ "owner": o }))),
+            (_, Some(q)) => block_on(release_queued(&api, &q)),
+            _ => block_on(simple(&api, "/release", json!({ "id": lease }))),
+        },
         Cmd::Reload => block_on(simple(&api, "/reload", json!({}))),
         Cmd::Why { who } => block_on(status::why(&api, &who)),
         Cmd::Procs { json } => block_on(status::procs(&api, json)),
         Cmd::Top { interval } => top::top(&api, interval),
         Cmd::Desktop { action } => block_on(desktop::desktop(&api, action)),
         Cmd::ScanDrm { sysfs, pci } => desktop::scan_drm(&sysfs, &pci),
+    };
+    if out::failed() {
+        return ExitCode::FAILURE;
     }
+    code
 }
 
 fn block_on(fut: impl std::future::Future<Output = ExitCode>) -> ExitCode {
@@ -198,9 +215,21 @@ fn block_on(fut: impl std::future::Future<Output = ExitCode>) -> ExitCode {
 
 /// POST a small request and print its `message`, or its error.
 async fn simple(addr: &str, path: &str, body: serde_json::Value) -> ExitCode {
-    match client::post_json(addr, path, &body).await {
+    said(addr, client::post_json(addr, path, &body).await)
+}
+
+/// `gpuq release --queued NAME`.
+async fn release_queued(addr: &str, name: &str) -> ExitCode {
+    said(addr, client::drop_queued(addr, name).await)
+}
+
+fn said(
+    addr: &str,
+    reply: Result<(hyper::StatusCode, serde_json::Value), client::ClientError>,
+) -> ExitCode {
+    match reply {
         Ok((_, v)) if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
-            println!(
+            outln!(
                 "{}",
                 v.get("message").and_then(|m| m.as_str()).unwrap_or("ok")
             );
@@ -225,8 +254,11 @@ fn not_running(addr: &str) -> ExitCode {
     ExitCode::from(EX_UNAVAILABLE)
 }
 
+/// A line on stderr. Like [`out::print`], it goes on when nobody reads it: `gpuq run` must not
+/// die, and take its job along, because the log it writes to is gone.
 fn say(msg: &str) {
-    eprintln!("gpuq: {msg}");
+    let line = format!("gpuq: {}\n", crate::text::lines(msg));
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
 /// `8G`, `3000M`, `512` (MiB) or `all`; see [`crate::config::parse_vram`].

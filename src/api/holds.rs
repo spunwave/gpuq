@@ -215,7 +215,8 @@ impl Holds {
                 return;
             }
         };
-        for h in list {
+        for mut h in list {
+            h.owner = crate::text::one_line(&h.owner);
             if let Some(pid) = h.pid {
                 if proc_start(pid).is_none() || proc_start(pid) != h.pid_start {
                     tracing::info!("hold {} dropped: its process {pid} is gone", h.owner);

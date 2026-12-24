@@ -121,9 +121,9 @@ fn install(scope: Scope, dry_run: bool) -> Result<(), String> {
     let exe = exe()?;
     if scope == Scope::User && service_is(Scope::System, "active") {
         let addr = api_addr(&Config::load(None).map_err(|e| e.to_string())?);
-        println!("gpuq already runs on this machine as a system service: nothing to set up.");
+        outln!("gpuq already runs on this machine as a system service: nothing to set up.");
         check_access(&addr)?;
-        println!("{}", first_commands(&addr));
+        outln!("{}", first_commands(&addr));
         return Ok(());
     }
     if scope == Scope::System && Path::new("/etc/NIXOS").exists() {
@@ -262,11 +262,11 @@ fn install(scope: Scope, dry_run: bool) -> Result<(), String> {
 
     let label = if dry_run { "Would change" } else { "Changing" };
     if steps.is_empty() {
-        println!("Nothing to change.");
+        outln!("Nothing to change.");
     } else {
-        println!("{label}:");
+        outln!("{label}:");
         for s in &steps {
-            println!("  - {}", s.text);
+            outln!("  - {}", s.text);
         }
     }
     if dry_run {
@@ -279,7 +279,7 @@ fn install(scope: Scope, dry_run: bool) -> Result<(), String> {
         })?;
     }
     if !systemd {
-        println!(
+        outln!(
             "\nThere is no systemd {}here, so start the daemon yourself and keep it running:\n  \
              {} daemon -c {}",
             if scope == Scope::User {
@@ -307,10 +307,10 @@ fn install(scope: Scope, dry_run: bool) -> Result<(), String> {
             scope.systemctl()
         ));
     }
-    println!("\ngpuq {version} is running, with {}.", cards.join(", "));
+    outln!("\ngpuq {version} is running, with {}.", cards.join(", "));
     if scope == Scope::System {
         if cfg.api.token_file.is_none() && cfg.api.token.is_none() {
-            println!(
+            outln!(
                 "\n{} was kept. Only root and the gpuq user can run jobs, until you add this to \
                  it and run `sudo systemctl restart gpuq`:\n  [api]\n  token_file = \
                  \"{SYSTEM_STATE}/api-token\"",
@@ -318,18 +318,18 @@ fn install(scope: Scope, dry_run: bool) -> Result<(), String> {
             );
         } else {
             if let Some(user) = joined {
-                println!(
+                outln!(
                     "{user}: log out and in again before `gpuq run` (or run `newgrp gpuq` in \
                      this shell)."
                 );
             }
-            println!("To let someone run jobs: sudo usermod -aG gpuq NAME, then a new login.");
+            outln!("To let someone run jobs: sudo usermod -aG gpuq NAME, then a new login.");
         }
     } else {
         check_access(&addr)?;
     }
-    println!("{}", first_commands(&addr));
-    println!(
+    outln!("{}", first_commands(&addr));
+    outln!(
         "\nConfig: {}\nLogs:   {}\nOllama, ComfyUI and other servers: {DOCS}/integrations.md",
         config.display(),
         scope.logs()
@@ -468,11 +468,11 @@ fn remove(scope: Scope, purge: bool, dry_run: bool) -> Result<(), String> {
         }
     }
     if steps.is_empty() {
-        println!("Nothing to remove.");
+        outln!("Nothing to remove.");
     } else {
-        println!("{}:", if dry_run { "Would do" } else { "Removing" });
+        outln!("{}:", if dry_run { "Would do" } else { "Removing" });
         for s in &steps {
-            println!("  - {}", s.text);
+            outln!("  - {}", s.text);
         }
     }
     if dry_run {
@@ -483,7 +483,7 @@ fn remove(scope: Scope, purge: bool, dry_run: bool) -> Result<(), String> {
     }
     if !purge && !left.is_empty() {
         let left: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
-        println!("Kept (--purge deletes them): {}", left.join(", "));
+        outln!("Kept (--purge deletes them): {}", left.join(", "));
     }
     Ok(())
 }

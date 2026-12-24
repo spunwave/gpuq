@@ -939,13 +939,13 @@ impl Actor {
     }
 
     fn event(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
+        let msg = crate::text::one_line(&msg.into());
         tracing::info!("{msg}");
         self.push_history(msg);
     }
 
     fn warn(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
+        let msg = crate::text::one_line(&msg.into());
         tracing::warn!("{msg}");
         self.push_history(msg);
     }
@@ -1235,6 +1235,10 @@ impl Actor {
             }
             Msg::CheckVram { sel, vram, reply } => {
                 let _ = reply.send(self.check_vram(&sel, vram));
+            }
+            Msg::DropQueued(name, reply) => {
+                let done = self.drop_queued(&name);
+                let _ = reply.send(done.unwrap_or_else(|| Err(format!("no queued job {name:?}"))));
             }
             Msg::Revoke(who, reply) => {
                 let _ = reply.send(self.revoke(&who));
@@ -1923,18 +1927,30 @@ impl Actor {
             if let Some(tx) = &lease.revoke_tx {
                 tx.send_replace(true);
             }
-            let msg = format!(
+            let mut msg = format!(
                 "released {} {}/{} (gpuq release)",
                 lease.id, lease.class, lease.name
             );
             self.event(msg.clone());
             self.after_release(lease, true);
+            if self.waiters.iter().any(|w| !w.is_llm() && w.name == who) {
+                msg.push_str(
+                    "; a queued job has the same name: `gpuq release --queued NAME` drops it",
+                );
+            }
             return Ok(msg);
         }
+        self.drop_queued(who)
+            .unwrap_or_else(|| Err(format!("no lease or queued job {who:?}")))
+    }
+
+    /// `gpuq release --queued`: drop the queued job of this name; None if there is none.
+    /// Never touches a lease.
+    fn drop_queued(&mut self, who: &str) -> Option<Result<String, String>> {
         let queued: Vec<usize> = (0..self.waiters.len())
             .filter(|&i| !self.waiters[i].is_llm() && self.waiters[i].name == who)
             .collect();
-        match queued.as_slice() {
+        Some(match queued.as_slice() {
             [i] => {
                 let w = self.waiters.remove(*i);
                 if let Some(resume) = w.resume_id() {
@@ -1945,9 +1961,9 @@ impl Actor {
                 self.event(msg.clone());
                 Ok(msg)
             }
-            [] => Err(format!("no lease or queued job {who:?}")),
+            [] => return None,
             _ => Err(format!("{} queued jobs are named {who:?}", queued.len())),
-        }
+        })
     }
 
     fn exclusive(&self, class: &str) -> bool {

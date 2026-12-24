@@ -7,6 +7,42 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-24
+
+Fixes for the first days of 0.6.0, and one new option: dropping a queued job without touching a
+running one of the same name.
+
+### Added
+
+- `gpuq release --queued NAME` (`POST /release` with `{"queued": NAME}`) drops the queued job
+  NAME and never ends a running one. An older daemon refuses the request. `gpuq top` uses it, so
+  it can now drop a queued job whose name a running one has too.
+
+### Changed
+
+- `gpuq release NAME` still ends the running job when a queued one has the same name, and now
+  says that the queued one is still there and how to drop it.
+- Without an LLM backend (`[llm] backend = "none"`), `gpuq top` leaves out the LLM details.
+- Dependencies updated, among them `rustls-webpki`, `webpki-roots`, `serde_json` and `url`,
+  whose older versions have published advisories, and yanked versions of `serde` and
+  `pin-project-lite`.
+
+### Fixed
+
+- Commands no longer panic when nobody reads their output, as in `gpuq setup | head -1`. `gpuq
+  setup` then finishes its work, and `gpuq run` keeps its job running when the log it writes to
+  goes away.
+- Control characters in a job name no longer reach the terminal through `gpuq status` and the
+  other commands. The daemon replaces them in new names, and `--json` output escapes them.
+- `gpuq --version` of a package built inside another git repository, such as the AUR one, shows
+  the commit of the release and not of that repository.
+- The install guide says that gpuq is on the [AUR](https://aur.archlinux.org/packages/gpuq).
+
+### Upgrading from 0.6.0
+
+Your config works as it is. As with every upgrade that restarts the service, running `gpuq run`
+jobs keep their lease and jobs still in the queue stop with an error.
+
 ## [0.6.0] - 2026-12-23
 
 One command installs gpuq and starts it, and `gpuq top` shows it live in the terminal.
@@ -327,7 +363,8 @@ the upgrade (they have no resume token): restart the daemon while no `gpuq run` 
 - Control API and the `daemon`, `check-config`, `status`, `run` and `hold` commands.
 - Static musl binaries, `.deb` and `.rpm` packages, and a PKGBUILD.
 
-[Unreleased]: https://github.com/spunwave/gpuq/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/spunwave/gpuq/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/spunwave/gpuq/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/spunwave/gpuq/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/spunwave/gpuq/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/spunwave/gpuq/compare/v0.4.0...v0.4.1

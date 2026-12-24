@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::client::{self, ClientError};
 use super::{not_running, say};
+use crate::text;
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -40,7 +41,7 @@ pub async fn desktop(addr: &str, action: Option<Action>) -> ExitCode {
     };
     match client::post_json(addr, path, &body).await {
         Ok((_, v)) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
-            println!("{}", s(&v, "message"));
+            outln!("{}", s(&v, "message"));
             ExitCode::SUCCESS
         }
         Ok((_, v)) => {
@@ -64,11 +65,11 @@ fn fail(addr: &str, e: ClientError) -> ExitCode {
 async fn status(addr: &str, json: bool) -> ExitCode {
     match client::get_json(addr, "/desktop").await {
         Ok(v) if json => {
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            outln!("{}", text::json(&v));
             ExitCode::SUCCESS
         }
         Ok(v) => {
-            print!("{}", render(&v));
+            out!("{}", render(&v));
             ExitCode::SUCCESS
         }
         Err(e) => fail(addr, e),
@@ -103,12 +104,13 @@ pub fn scan_drm(sysfs: &std::path::Path, pci: &str) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let scan = crate::desktop::procs::scan(std::path::Path::new("/proc"), &nodes);
-    println!("{}", serde_json::to_string(&scan).unwrap_or_default());
+    outln!("{}", text::json(&json!(scan)));
     ExitCode::SUCCESS
 }
 
 /// The text form of `GET /desktop`.
 pub fn render(v: &Value) -> String {
+    let v = &text::clean(v);
     let mut out = String::new();
     let mut put = |label: &str, text: String| out.push_str(&format!("{label:<10} {text}\n"));
     put("desktop", super::status::desktop_line(v));

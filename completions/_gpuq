@@ -104,10 +104,11 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (release)
 _arguments "${_arguments_options[@]}" : \
+'(--owner)--queued=[Drop the queued job NAME. Never ends a running job, even one with the same name]:NAME:_default' \
 '--owner=[End whatever NAME holds (a \`gpuq hold --owner NAME\`, or the lease named NAME). Nothing held is not an error]:NAME:_default' \
 '--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '::lease -- Lease id (from `gpuq status`) or name:_default' \
 && ret=0
 ;;

@@ -724,3 +724,151 @@ async fn hold_until_release_returns_at_once_and_release_owner_ends_it() {
     }
     assert!(api.rig.status().await.leases.is_empty());
 }
+
+/// A pipe nobody reads any more: every write to it fails.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = nix::unistd::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
+
+/// The exit code of a command whose output and errors go to a closed pipe.
+async fn unread(addr: SocketAddr, args: &[&str]) -> i32 {
+    let mut cmd = gpuq(addr, args);
+    cmd.stdout(closed_pipe()).stderr(closed_pipe());
+    let mut child = cmd.spawn().unwrap();
+    timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("gpuq did not finish in 20 s")
+        .unwrap()
+        .code()
+        .unwrap_or(-1)
+}
+
+#[tokio::test]
+async fn a_closed_pipe_does_not_stop_a_command() {
+    let api = api().await;
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["hold", "--vram", "1G", "--until-release", "--owner", "me"],
+        &["why", "me"],
+        &["release", "--owner", "me"],
+    ] {
+        assert_eq!(unread(api.addr, args).await, 0, "{args:?}");
+    }
+    assert!(api.rig.status().await.leases.is_empty());
+    assert_eq!(unread(api.addr, &["release", "nobody"]).await, 1);
+    let nothing = free_addr().await;
+    assert_eq!(unread(nothing, &["status"]).await, 69);
+}
+
+#[tokio::test]
+async fn a_job_outlives_the_log_gpuq_run_writes_to() {
+    let api = api().await;
+    let script = r#"trap 'exit 5' USR1; while :; do sleep 0.05; done"#;
+    let args = [
+        "run",
+        "--yieldable",
+        "--vram",
+        "1G",
+        "--name",
+        "job",
+        "--",
+        "sh",
+        "-c",
+        script,
+    ];
+    let mut cmd = gpuq(api.addr, &args);
+    cmd.stdout(closed_pipe()).stderr(closed_pipe());
+    let mut job = cmd.spawn().unwrap();
+    assert!(
+        status_within(&api.rig, Duration::from_secs(5), |s| !s.leases.is_empty()).await,
+        "no lease"
+    );
+    // gpuq run sends the signal, then says so.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(run(api.addr, &["release", "job"]).await.rc, 0);
+    let st = timeout(Duration::from_secs(10), job.wait()).await.unwrap();
+    assert_eq!(st.unwrap().code(), Some(5), "the job stops by itself");
+}
+
+#[tokio::test]
+async fn release_queued_drops_the_queued_namesake() {
+    let api = api().await;
+    let job = |script: &str| {
+        let args = ["run", "--name", "train", "--", "sh", "-c", script];
+        gpuq(api.addr, &args).spawn().unwrap()
+    };
+    let mut running = job("sleep 30");
+    assert!(status_within(&api.rig, Duration::from_secs(5), |s| s.leases.len() == 1).await);
+    let queued = job("exit 0");
+    assert!(status_within(&api.rig, Duration::from_secs(5), |s| s.queue.len() == 1).await);
+    let d = run(api.addr, &["release", "--queued", "train"]).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.out.contains("cancelled queued"), "{}", d.out);
+    assert_ne!(finish(queued).await.rc, 0);
+    assert_eq!(api.rig.status().await.leases.len(), 1);
+    assert!(running.try_wait().unwrap().is_none(), "still running");
+    let d = run(api.addr, &["release", "--queued", "train"]).await;
+    assert_eq!(d.rc, 1, "{}", d.out);
+    assert!(d.err.contains("no queued job"), "{}", d.err);
+    for args in [
+        &["release", "train", "--queued", "train"][..],
+        &["release", "--owner", "train", "--queued", "train"],
+        &["release"],
+    ] {
+        assert_eq!(run(api.addr, args).await.rc, 2, "{args:?}");
+    }
+}
+
+/// What gpuq 0.6.0 answers to a body without `id` and `owner`.
+#[tokio::test]
+async fn release_queued_says_that_the_daemon_is_too_old() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = old.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut c, _) = old.accept().await.unwrap();
+        let _ = c.read(&mut [0; 4096]).await;
+        let body = r#"{"error":"body must be {\"id\": \"<lease id or name>\"}"}"#;
+        let len = body.len();
+        let reply = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {len}\r\n\r\n{body}");
+        c.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let d = run(addr, &["release", "--queued", "train"]).await;
+    assert_eq!(d.rc, 1, "{}", d.out);
+    assert!(d.err.contains("older than 0.6.1"), "{}", d.err);
+}
+
+#[tokio::test]
+async fn control_characters_in_names_do_not_reach_the_terminal() {
+    let api = api().await;
+    let evil = "a\x1b]0;owned\x07\u{9b}31m\u{202e}b\nlease x";
+    let bad = |c: char| c != '\n' && (c.is_control() || c == '\u{202e}');
+    let mut job = gpuq(api.addr, &["run", "--name", evil, "--", "sleep", "30"])
+        .spawn()
+        .unwrap();
+    assert!(status_within(&api.rig, Duration::from_secs(5), |s| s.leases.len() == 1).await);
+    let hold = ["hold", "--until-release", "--owner", evil];
+    let d = run(api.addr, &hold).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(!d.out.chars().any(bad), "{:?}", d.out);
+    // The name is asked for as it was given, and found.
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["why", evil],
+        &["release", "--owner", evil],
+        &["release", evil],
+        &["release", evil],
+        &["status"],
+    ] {
+        let d = run(api.addr, args).await;
+        let all = d.out + &d.err;
+        assert!(!all.chars().any(bad), "{args:?}: {all:?}");
+        assert!(all.contains("owned"), "{args:?}: {all:?}");
+        assert!(!all.contains("\nlease x"), "{args:?}: {all:?}");
+    }
+    let _ = timeout(Duration::from_secs(5), job.wait()).await.unwrap();
+}

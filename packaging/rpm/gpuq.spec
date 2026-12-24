@@ -8,7 +8,7 @@
 %global _lto_cflags %{nil}
 
 Name:           gpuq
-Version:        0.6.0
+Version:        0.6.1
 Release:        1%{?dist}
 Summary:        GPU scheduler for Linux
 # gpuq is GPL-3.0-or-later; the rest covers the vendored crates linked into the binary.
@@ -119,6 +119,11 @@ cargo test --offline --locked %{?_smp_mflags}
 %{_datadir}/fish/vendor_completions.d/%{name}.fish
 
 %changelog
+* Thu Dec 24 2026 spunwave <contact@spunwave.com> - 0.6.1-1
+- gpuq release --queued drops a queued job without ending a running one of the same name
+- Commands no longer panic when their output is cut off; control characters in job names
+  are not printed; dependencies with published advisories updated
+
 * Wed Dec 23 2026 spunwave <contact@spunwave.com> - 0.6.0-1
 - gpuq setup writes a config, starts the service and checks that you can run jobs
 - gpuq top shows the status live in the terminal

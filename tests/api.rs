@@ -628,6 +628,69 @@ async fn release_drops_a_queued_job() {
     assert!(status_within(&api.rig, PING * 3, |s| s.queue.is_empty()).await);
 }
 
+/// A running and a queued job of the same name, "train".
+async fn namesakes(api: &TestApi) -> (Events, Events) {
+    let mut running = api
+        .lease_ok(json!({"class": "batch", "vram": "all", "name": "train"}))
+        .await;
+    running.until("granted").await;
+    let mut queued = api
+        .lease_ok(json!({"class": "batch", "vram": "all", "name": "train"}))
+        .await;
+    queued.until("queued").await;
+    assert!(status_within(&api.rig, PING * 3, |s| s.queue.len() == 1).await);
+    (running, queued)
+}
+
+#[tokio::test]
+async fn release_queued_leaves_a_running_namesake_alone() {
+    let api = api().await;
+    let (_running, _queued) = namesakes(&api).await;
+    let id = api.rig.status().await.leases[0].id.clone();
+    let (status, body) = api.post("/release", json!({"queued": "train"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled queued batch/train"),
+        "{body}"
+    );
+    assert!(status_within(&api.rig, PING * 3, |s| s.queue.is_empty()).await);
+    let st = api.rig.status().await;
+    assert_eq!(st.leases.len(), 1);
+    assert_eq!(st.leases[0].id, id);
+    // With none queued it is an error, never the running lease.
+    let (status, body) = api.post("/release", json!({"queued": "train"})).await;
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = api.post("/release", json!({"queued": id.as_str()})).await;
+    assert_eq!(status, 404, "{body}");
+    for bad in [
+        json!({"id": "train", "queued": true}),
+        json!({"id": "train", "queued": "train"}),
+        json!({"owner": "train", "queued": "train"}),
+        json!({"queued": ""}),
+    ] {
+        let (status, body) = api.post("/release", bad.clone()).await;
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(api.rig.status().await.leases.len(), 1);
+}
+
+#[tokio::test]
+async fn release_by_name_still_ends_the_running_one_and_names_the_queued_one() {
+    let api = api().await;
+    let (mut running, mut queued) = namesakes(&api).await;
+    let (status, body) = api.post("/release", json!({"id": "train"})).await;
+    assert_eq!(status, 200, "{body}");
+    let msg = body["message"].as_str().unwrap();
+    assert!(msg.starts_with("released "), "{msg}");
+    assert!(msg.contains("gpuq release --queued"), "{msg}");
+    running.until("revoked").await;
+    // The queued one gets the card.
+    queued.until("granted").await;
+}
+
 #[tokio::test]
 async fn status_json_has_schema_and_version() {
     let api = api().await;

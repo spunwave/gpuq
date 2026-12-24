@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::client::{self, ClientError};
 use super::{not_running, say};
+use crate::text;
 
 pub async fn status(addr: &str, json: bool) -> ExitCode {
     let st = match client::get_json(addr, "/status").await {
@@ -19,9 +20,9 @@ pub async fn status(addr: &str, json: bool) -> ExitCode {
         }
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+        outln!("{}", text::json(&st));
     } else {
-        print!("{}", render(&st));
+        out!("{}", render(&st));
     }
     ExitCode::SUCCESS
 }
@@ -43,7 +44,7 @@ pub async fn why(addr: &str, who: &str) -> ExitCode {
         ));
         return ExitCode::FAILURE;
     }
-    print!("{text}");
+    out!("{text}");
     ExitCode::SUCCESS
 }
 
@@ -58,15 +59,16 @@ pub async fn procs(addr: &str, json: bool) -> ExitCode {
         }
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        outln!("{}", text::json(&v));
     } else {
-        print!("{}", procs_text(&v));
+        out!("{}", procs_text(&v));
     }
     ExitCode::SUCCESS
 }
 
 /// The text form of a `/procs` answer.
 pub(super) fn procs_text(v: &Value) -> String {
+    let v = &text::clean(v);
     let mut out = String::new();
     for (card, holders) in v.as_object().into_iter().flatten() {
         if let Some(e) = holders.get("error").and_then(Value::as_str) {
@@ -127,6 +129,7 @@ pub(super) fn hold_text(h: &Value) -> String {
 }
 
 pub(super) fn explain(st: &Value, who: &str) -> String {
+    let (st, who) = (&text::clean(st), &*text::one_line(who));
     let hit = |v: &Value| s(v, "id") == who || s(v, "name") == who || s(v, "class") == who;
     let mut out = String::new();
     for h in arr(st, "holds")
@@ -198,6 +201,7 @@ pub(super) fn n(v: &Value, key: &str) -> u64 {
 
 /// The text form of a status object.
 fn render(st: &Value) -> String {
+    let st = &text::clean(st);
     let mut out = String::new();
     let cards = arr(st, "cards");
     let many = cards.len() > 1;

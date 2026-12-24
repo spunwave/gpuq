@@ -590,7 +590,7 @@ async fn hold_daemon_side(addr: &str, a: HoldArgs) -> ExitCode {
     if a.cmd.is_empty() {
         return match post_hold(addr, &body).await {
             Ok(text) => {
-                println!("{text}; `gpuq release --owner {owner}` gives it back");
+                outln!("{text}; `gpuq release --owner {owner}` gives it back");
                 ExitCode::SUCCESS
             }
             Err(code) => code,
