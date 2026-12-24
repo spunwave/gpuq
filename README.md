@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/cover-dark.svg">
-    <img src="docs/readme/cover.svg" width="100%" alt="gpuq by spunwave: share your GPUs without running out of VRAM. On a 24 GB GPU, ComfyUI does not fit next to Ollama, so it waits. Then it runs next to Blender.">
-  </picture>
+  <img src="docs/readme/cover.svg" width="100%" alt="gpuq by spunwave: share your GPUs without running out of VRAM. On a 24 GB GPU, ComfyUI does not fit next to Ollama, so it waits. Then it runs next to Blender.">
 </p>
 
 ![gpuq top in a terminal: two GPUs with their VRAM bars, the running jobs, the ones that wait and why, and the latest events. The model is unloaded for two jobs, then loaded again.](docs/readme/top.svg)
