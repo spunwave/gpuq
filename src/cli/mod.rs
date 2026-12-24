@@ -17,6 +17,8 @@
 //! Clients find the daemon through `GPUQ_API` (default `127.0.0.1:9390`) and exit with 69
 //! when nothing answers there.
 
+#[macro_use]
+mod out;
 mod client;
 mod daemon;
 mod desktop;
@@ -25,6 +27,7 @@ mod setup;
 mod status;
 mod top;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -159,7 +162,7 @@ pub fn main() -> ExitCode {
         .api
         .or_else(|| std::env::var("GPUQ_API").ok().filter(|v| !v.is_empty()))
         .unwrap_or_else(|| DEFAULT_API.to_owned());
-    match cli.cmd {
+    let code = match cli.cmd {
         Cmd::Setup(args) => setup::setup(args),
         Cmd::Daemon { config, verbose } => daemon::run_daemon(config, verbose),
         Cmd::CheckConfig { config, strict } => daemon::check_config(config, strict),
@@ -180,7 +183,11 @@ pub fn main() -> ExitCode {
         Cmd::Top { interval } => top::top(&api, interval),
         Cmd::Desktop { action } => block_on(desktop::desktop(&api, action)),
         Cmd::ScanDrm { sysfs, pci } => desktop::scan_drm(&sysfs, &pci),
+    };
+    if out::failed() {
+        return ExitCode::FAILURE;
     }
+    code
 }
 
 fn block_on(fut: impl std::future::Future<Output = ExitCode>) -> ExitCode {
@@ -200,7 +207,7 @@ fn block_on(fut: impl std::future::Future<Output = ExitCode>) -> ExitCode {
 async fn simple(addr: &str, path: &str, body: serde_json::Value) -> ExitCode {
     match client::post_json(addr, path, &body).await {
         Ok((_, v)) if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
-            println!(
+            outln!(
                 "{}",
                 v.get("message").and_then(|m| m.as_str()).unwrap_or("ok")
             );
@@ -225,8 +232,11 @@ fn not_running(addr: &str) -> ExitCode {
     ExitCode::from(EX_UNAVAILABLE)
 }
 
+/// A line on stderr. Like [`out::print`], it goes on when nobody reads it: `gpuq run` must not
+/// die, and take its job along, because the log it writes to is gone.
 fn say(msg: &str) {
-    eprintln!("gpuq: {msg}");
+    let line = format!("gpuq: {}\n", crate::text::lines(msg));
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
 /// `8G`, `3000M`, `512` (MiB) or `all`; see [`crate::config::parse_vram`].

@@ -49,6 +49,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use crate::arbiter::{ArbiterError, CardSel, ClassVram, Classes, Handle, LeaseRequest, Vram};
+use crate::text::one_line;
 
 mod holds;
 pub use holds::{process_exit, HoldInfo, Holds};
@@ -454,14 +455,15 @@ impl Api {
             Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
         };
         let body = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+        // Names are kept as `one_line`, so what is asked for is compared as that too.
         if let Some(owner) = body
             .get("owner")
             .and_then(Value::as_str)
             .filter(|o| !o.is_empty())
         {
-            return self.release_owner(owner).await;
+            return self.release_owner(&one_line(owner)).await;
         }
-        let who = body.get("id").and_then(Value::as_str).map(str::to_owned);
+        let who = body.get("id").and_then(Value::as_str).map(one_line);
         let Some(who) = who.filter(|w| !w.is_empty()) else {
             return json_resp(
                 StatusCode::BAD_REQUEST,
@@ -724,6 +726,8 @@ fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
         Some(l) => l,
         None => text("name")?.unwrap_or_default(),
     };
+    // It is shown in terminals and logs, and handed to hooks.
+    let name = one_line(&name);
     let yieldable = match obj.get("yieldable") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),

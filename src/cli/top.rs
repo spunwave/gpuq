@@ -27,6 +27,7 @@ use super::say;
 use super::status::{
     age, arr, clock, explain, hold_line, immich_line, model_line, n, procs_text, s,
 };
+use crate::text::unsafe_char;
 
 /// How long one request may take before the screen says gpuq does not answer.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -1373,12 +1374,6 @@ fn wrap(text: &str, width: usize) -> Vec<Line<'static>> {
         out.push(Line::from(cur));
     }
     out
-}
-
-/// Control characters, and the marks that reorder text (a name could pose as another).
-fn unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The `POST /hold` body for `CLASS [VRAM] [OWNER]`; None without a class.

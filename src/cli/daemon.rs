@@ -105,12 +105,12 @@ pub fn check_config(path: Option<PathBuf>, strict: bool) -> ExitCode {
         }
     };
     match Config::resolve_path(path.as_deref()) {
-        Ok(Some(p)) => println!("config: {}", p.display()),
-        _ => println!("config: built-in defaults"),
+        Ok(Some(p)) => outln!("config: {}", p.display()),
+        _ => outln!("config: built-in defaults"),
     }
     let found = cfg.detect();
     let specs = cfg.cards_with(&found);
-    print!("{}", cfg.describe_with(&found));
+    out!("{}", cfg.describe_with(&found));
     let problems = cfg.reference_problems(&specs);
     if !problems.is_empty() {
         report_config_error(&ConfigError::Invalid(problems));
@@ -120,19 +120,20 @@ pub fn check_config(path: Option<PathBuf>, strict: bool) -> ExitCode {
     let mut failed = false;
     for (name, reading) in read_cards(specs) {
         match reading {
-            Ok((device, r)) if multi => println!(
+            Ok((device, r)) if multi => outln!(
                 "probe {name}: {device}, {} / {} MiB used",
-                r.used_mib, r.total_mib
+                r.used_mib,
+                r.total_mib
             ),
             Ok((device, r)) => {
-                println!("probe: {device}, {} / {} MiB used", r.used_mib, r.total_mib)
+                outln!("probe: {device}, {} / {} MiB used", r.used_mib, r.total_mib)
             }
             Err(e) => {
                 failed = true;
                 if multi {
-                    eprintln!("gpuq: warning: card {name}: VRAM probe failed: {e}");
+                    say(&format!("warning: card {name}: VRAM probe failed: {e}"));
                 } else {
-                    eprintln!("gpuq: warning: VRAM probe failed: {e}");
+                    say(&format!("warning: VRAM probe failed: {e}"));
                 }
             }
         }

@@ -179,7 +179,16 @@ impl TestApi {
     /// Serve again on the same port, like a gpuq restart.
     pub async fn restart(&mut self) {
         self.stop().await;
-        let listener = TcpListener::bind(self.addr).await.unwrap();
+        // A child another test just forked holds a copy of the old socket until it execs.
+        let mut tries = 0;
+        let listener = loop {
+            match TcpListener::bind(self.addr).await {
+                Ok(l) => break l,
+                Err(e) if tries == 100 => panic!("cannot bind {} again: {e}", self.addr),
+                Err(_) => tries += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         self.serve(listener);
     }
 

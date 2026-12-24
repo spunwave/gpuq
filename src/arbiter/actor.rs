@@ -939,13 +939,13 @@ impl Actor {
     }
 
     fn event(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
+        let msg = crate::text::one_line(&msg.into());
         tracing::info!("{msg}");
         self.push_history(msg);
     }
 
     fn warn(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
+        let msg = crate::text::one_line(&msg.into());
         tracing::warn!("{msg}");
         self.push_history(msg);
     }

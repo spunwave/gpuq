@@ -181,6 +181,26 @@ fn text(o: Output) -> (bool, String) {
     (o.status.success(), t)
 }
 
+/// `gpuq setup | head -1`: it still does all of its work.
+#[test]
+fn finishes_when_nobody_reads_its_output() {
+    let Some(h) = Home::new() else { return };
+    h.write_config();
+    for args in [&["setup"][..], &["setup", "--dry-run"], &["check-config"]] {
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        drop(reader);
+        let errors = writer.try_clone().unwrap();
+        let st = h
+            .cmd(GPUQ)
+            .args(args)
+            .stdout(writer)
+            .stderr(errors)
+            .status();
+        assert_eq!(st.unwrap().code(), Some(0), "{args:?}");
+    }
+    assert!(h.path("enabled").exists(), "service started");
+}
+
 #[test]
 fn sets_up_twice_and_removes() {
     let Some(h) = Home::new() else { return };
