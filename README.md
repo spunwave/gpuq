@@ -11,7 +11,7 @@ gpuq lets several programs share your GPUs without running out of VRAM: it queue
 unloads LLM models and stops services until there is room. The terminal above is `gpuq top`:
 what runs on each card, what waits, and why.
 
-![Without gpuq, every program grabs the GPU and one runs out of memory. With gpuq, programs queue by priority class and each gets a card when there is room.](docs/overview.svg)
+![Without gpuq, ComfyUI does not fit next to Ollama on the 24 GB GPU and runs out of memory. With gpuq, ComfyUI and Blender wait their turn, and run side by side once the card has room.](docs/overview.svg)
 
 https://github.com/user-attachments/assets/c62e5e80-7f69-45e5-9a54-a391b5e98c51
 
