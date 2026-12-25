@@ -614,6 +614,18 @@ fn declared_mib(held: &[Vram]) -> Mib {
         .fold(0, Mib::saturating_add)
 }
 
+/// Whether process `pid` exists, whoever owns it.
+#[cfg(unix)]
+fn runs(pid: u32) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    i32::try_from(pid).is_ok_and(|p| kill(Pid::from_raw(p), None) != Err(Errno::ESRCH))
+}
+
+#[cfg(not(unix))]
+fn runs(_pid: u32) -> bool {
+    true
+}
+
 fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -773,6 +785,8 @@ struct Actor {
     /// re-adoption.
     resume: HashMap<String, ResumeEntry>,
     resume_file: Option<PathBuf>,
+    /// Leases that were held when the previous gpuq stopped and are not back yet.
+    lost: HashSet<String>,
     /// Without a state dir to keep resume secrets across a restart: until then, a resume of
     /// an unknown lease is taken on trust, as before secrets existed.
     trust_unknown_until: Option<Instant>,
@@ -894,6 +908,7 @@ impl Actor {
             boot: unix_secs(SystemTime::now()) & 0xFFFFF,
             resume: HashMap::new(),
             resume_file: None,
+            lost: HashSet::new(),
             trust_unknown_until: None,
             deadline: None,
         }
@@ -1558,6 +1573,19 @@ impl Actor {
             || self.waiters.iter().any(|w| w.resume_id() == Some(id))
     }
 
+    /// Whether a job from before a restart still runs on `card` and has not taken its lease
+    /// back yet. Its memory is in use all the same: nobody else gets the card meanwhile.
+    fn awaited(&self, card: usize) -> bool {
+        let now = Instant::now();
+        self.lost.iter().any(|id| {
+            let asks = self.waiters.iter().any(|w| w.resume_id() == Some(id));
+            self.resume.get(id).is_some_and(|e| {
+                let may_come = e.expires_at.is_some_and(|at| now < at) && e.pid.map_or(true, runs);
+                e.cards.contains(&card) && !e.revoked && (asks || may_come)
+            })
+        })
+    }
+
     fn check_resume(&mut self, id: &str, req: &LeaseRequest) -> Result<(), ArbiterError> {
         self.resume_entry(id, req)?;
         if self.resume_active(id) {
@@ -1633,6 +1661,7 @@ impl Actor {
             if saved.token.is_empty() {
                 continue;
             }
+            self.lost.insert(saved.id.clone());
             self.resume.insert(
                 saved.id,
                 ResumeEntry {
@@ -2242,12 +2271,15 @@ impl Actor {
         })
     }
 
-    /// The best waiter that can use `card`.
+    /// The best waiter that can use `card`. After a restart, the jobs that still run there
+    /// come before everyone else.
     fn top_for(&self, card: usize) -> Option<usize> {
+        let awaited = !self.cards[card].state.is_llm() && self.awaited(card);
         self.waiters
             .iter()
             .enumerate()
             .filter(|(_, w)| self.waiter_can_use_eventually(card, w))
+            .filter(|(_, w)| !awaited || w.resume_id().is_some())
             .min_by_key(|(_, w)| w.key())
             .map(|(i, _)| i)
     }
@@ -2621,7 +2653,20 @@ impl Actor {
                 self.cards[i].baseline = Some(r.used_mib);
             }
         }
-        let Some(idx) = self.top_for(i) else {
+        let top = self.top_for(i);
+        if top.is_none() && self.awaited(i) {
+            // Looked at again soon: the job may end without coming back.
+            self.want(Instant::now() + Duration::from_secs(1));
+            for idx in 0..self.waiters.len() {
+                if self.waiter_can_use_eventually(i, &self.waiters[idx]) {
+                    let text =
+                        "waiting for a job from before gpuq restarted to take its lease back";
+                    self.note(idx, i, text.into());
+                }
+            }
+            return false;
+        }
+        let Some(idx) = top else {
             return self.maybe_reload_idle(i);
         };
         if self.waiters[idx].is_llm() {
@@ -3099,6 +3144,7 @@ impl Actor {
                 age_s(w.since)
             ));
             self.resume.insert(id.clone(), entry);
+            self.lost.remove(&id);
         } else {
             self.event(format!(
                 "grant {id} {}/{}{on} vram={vram} after {:.0}s",

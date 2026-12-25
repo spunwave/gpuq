@@ -585,6 +585,59 @@ async fn resume_capability_survives_a_restart_file() {
     drop(again);
 }
 
+/// A gpuq that starts while a job of `pid` still held a lease when the last one stopped. Also
+/// the request the job's client takes it back with.
+async fn restarted_under(pid: u32) -> (Rig, gpuq::arbiter::LeaseRequest, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |n: &str| dir.path().join(n);
+    let rig = Rig::start_with(false, None, |s| s.tuning.resume_grace = secs(8.0)).await;
+    rig.handle.set_resume_file(Some(file("old")));
+    let mut req = request("batch", Vram::Mib(1000), false, "job");
+    req.pid = Some(pid);
+    let lease = rig.handle.acquire(req).await.unwrap();
+    std::fs::copy(file("old"), file("new")).unwrap();
+    let again = resume_of(&lease);
+    let rig = Rig::start_with(false, None, |s| s.tuning.resume_grace = secs(8.0)).await;
+    rig.handle.set_resume_file(Some(file("new")));
+    rig.status().await;
+    (rig, again, dir)
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_a_running_job_comes_back_before_anyone_gets_the_card() {
+    let (rig, again, _dir) = restarted_under(std::process::id()).await;
+    let chat = rig.spawn_chat("big");
+    let other = rig.spawn_acquire("interactive", Vram::Mib(1000), false, "new");
+    sleep(secs(3.0)).await;
+    let st = rig.status().await;
+    assert!(!rig.card.is_loaded("big") && st.leases.is_empty());
+    assert!(st.queue[0].why.contains("before gpuq restarted"), "{st:?}");
+    let lease = timeout(secs(1.0), rig.handle.acquire(again))
+        .await
+        .expect("it waits behind the others")
+        .unwrap();
+    assert!(!rig.card.is_loaded("big"));
+    drop(lease);
+    assert_eq!(done(chat).await, 200);
+    drop(granted(other).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_nobody_waits_for_a_job_that_ended_or_never_comes_back() {
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    let (rig, _, _dir) = restarted_under(ended.id()).await;
+    let at = Instant::now();
+    assert_eq!(rig.chat("big").await, 200);
+    assert!(at.elapsed() < secs(5.0), "{:?}", at.elapsed());
+
+    let (rig, _, _dir) = restarted_under(std::process::id()).await;
+    let at = Instant::now();
+    assert_eq!(rig.chat("big").await, 200);
+    let waited = at.elapsed();
+    assert!(waited > secs(7.0) && waited < secs(10.0), "{waited:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn start_with_empty_card_waits_for_leases_to_resume() {
     let rig = Rig::start_with(false, None, |s| s.tuning.resume_grace = secs(0.5)).await;

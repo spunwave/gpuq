@@ -17,6 +17,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The q of gpuq in the header of `gpuq top` is coral, the color of the logo.
 
+### Fixed
+
+- After a restart of gpuq during a job, an LLM request or a new job no longer gets the card
+  before the running job has taken its lease back. The wait ends when the job is back or gone,
+  at the latest after `resume_grace_s`.
+
 ## [0.6.1] - 2026-12-24
 
 Fixes for the first days of 0.6.0, and one new option: dropping a queued job without touching a
