@@ -13,8 +13,6 @@ what runs on each card, what waits, and why.
 
 ![Without gpuq, ComfyUI does not fit next to llama.cpp on the 24 GB GPU and runs out of memory. With gpuq, ComfyUI and Blender wait their turn, and run side by side once the card has room.](docs/overview.svg)
 
-https://github.com/user-attachments/assets/272f1f68-e8ae-4331-a875-0ab0a6d31d86
-
 ```
 torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total
 capacity of 23.57 GiB of which 1.06 GiB is free.
