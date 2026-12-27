@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/readme/cover.svg" width="100%" alt="gpuq by spunwave, with its logo, a coral flamingo that forms the letter q: share your GPUs without running out of VRAM. On a 24 GB GPU, ComfyUI does not fit next to Ollama, so it waits. Then it runs next to Blender.">
+  <img src="docs/readme/cover.svg" width="100%" alt="gpuq by spunwave, with its logo, a coral flamingo that forms the letter q: share your GPUs without running out of VRAM. On a 24 GB GPU, ComfyUI does not fit next to llama.cpp, so it waits. Then it runs next to Blender.">
 </p>
 
 ![gpuq top in a terminal: two GPUs with their VRAM bars, the running jobs, the ones that wait and why, and the latest events. The model is unloaded for two jobs, then loaded again.](docs/readme/top.svg)
@@ -11,9 +11,7 @@ gpuq lets several programs share your GPUs without running out of VRAM: it queue
 unloads LLM models and stops services until there is room. The terminal above is `gpuq top`:
 what runs on each card, what waits, and why.
 
-![Without gpuq, ComfyUI does not fit next to Ollama on the 24 GB GPU and runs out of memory. With gpuq, ComfyUI and Blender wait their turn, and run side by side once the card has room.](docs/overview.svg)
-
-https://github.com/user-attachments/assets/272f1f68-e8ae-4331-a875-0ab0a6d31d86
+![Without gpuq, ComfyUI does not fit next to llama.cpp on the 24 GB GPU and runs out of memory. With gpuq, ComfyUI and Blender wait their turn, and run side by side once the card has room.](docs/overview.svg)
 
 ```
 torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total
@@ -25,20 +23,20 @@ ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9216.00 MiB on device 0: 
 failed: out of memory
 ```
 
-This is what you get when several programs share a GPU. Ollama keeps a model loaded, ComfyUI
+This is what you get when several programs share a GPU. llama.cpp keeps a model loaded, ComfyUI
 starts a workflow, a training script starts, and whichever asks for VRAM last fails. Each one
 assumes it has the card to itself.
 
 gpuq is a scheduler for Linux machines with one or more GPUs that hands the cards out in turn,
 by priority and free VRAM. Programs that fit run side by side. When one does not fit, it
 waits, or gpuq makes room: it unloads the model from the LLM server, stops a service, or
-signals a lower-priority job so it can exit cleanly. HTTP requests to Ollama, ComfyUI and
-similar servers are held until the card is free, so their clients do not need to know about
-gpuq.
+signals a lower-priority job so it can exit cleanly. HTTP requests to llama.cpp, Strata (through
+llama-swap), Ollama, ComfyUI and similar servers are held until the card is free, so their
+clients do not need to know about gpuq.
 
-It is for a home server where Ollama, ComfyUI and Whisper share one card, a gaming PC
-whose card also runs local AI, or a lab machine where several people run jobs on the same
-GPUs.
+It is for a home server where llama.cpp, Strata or Ollama shares one card with ComfyUI and
+Whisper, a gaming PC whose card also runs local AI, or a lab machine where several people run
+jobs on the same GPUs.
 
 ## Install
 
@@ -63,8 +61,8 @@ To upgrade, run the same command again. Packages for Debian, Ubuntu, Fedora and 
 (AUR), Nix, building from source, uninstalling: [docs/install.md](docs/install.md).
 
 A second `gpuq run` that does not fit next to the first waits in the queue until the card has
-room. To put Ollama, ComfyUI or another server behind gpuq, see
-[docs/integrations.md](docs/integrations.md) and the configs in [examples/](examples/).
+room. To put llama.cpp, Strata (through llama-swap), Ollama, ComfyUI or another server behind
+gpuq, see [docs/integrations.md](docs/integrations.md) and the configs in [examples/](examples/).
 
 gpuq works with any program that uses the GPU, not only AI tools: renders, video encodes,
 simulations and compute jobs go through `gpuq run`. It is in early development; the
@@ -98,7 +96,8 @@ How the scheduler works inside: [docs/how-it-works.md](docs/how-it-works.md).
 - Any command, through `gpuq run`: Blender, ffmpeg, training scripts, CUDA, ROCm or Vulkan programs
 - Any service managed by systemd, Docker, Podman or custom commands
 - Programs that integrate directly, through the [lease API](docs/lease-api.md)
-- LLM servers, with model unloading: llama-swap, Ollama, llama.cpp `llama-server`, vLLM, SGLang
+- LLM servers, with model unloading: llama.cpp `llama-server`,
+  [Strata](https://github.com/Niko1221/Strata) through llama-swap, llama-swap, Ollama, vLLM, SGLang
 - ComfyUI, with request gating
 - Stable Diffusion web UIs (AUTOMATIC1111, Forge, SD.Next), LM Studio and text-generation-webui,
   with request gating and model unloading through their APIs

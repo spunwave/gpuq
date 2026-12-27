@@ -3,7 +3,7 @@
 
     uv run --with fonttools --with brotli docs/readme/src/cover.py
 
-The picture is VRAM (up) over time (right). ComfyUI does not fit above Ollama, so it waits;
+The picture is VRAM (up) over time (right). ComfyUI does not fit above llama.cpp, so it waits;
 once the model is unloaded it runs next to the render. Colors, type and logo are the spunwave
 brand's; the red is gpuq's own on spunwave.com. The logo files are used as they are.
 The file holds both themes and follows prefers-color-scheme: a <picture> with a second file
@@ -76,7 +76,7 @@ svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewB
 {text(name, 'gpuq', 157, 218, 293, -.055)}
 {text(sans, 'Share your GPUs without', 44, 60, 436, -.02)}
 {text(sans, 'running out of VRAM.', 44, 60, 488, -.02)}
-{block(LEFT, 868, 0, 17, fill(LAGOON), fill('#fff'), 'Ollama')}
+{block(LEFT, 868, 0, 17, fill(LAGOON), fill('#fff'), 'llama.cpp')}
 {block(876, 1300, 0, 11, 'class="render"', 'class="on-render"', 'Blender')}
 {block(876, 1098, 11, 10, fill(RED), fill('#fff'), 'ComfyUI')}
 {block(1106, 1300, 11, 8, fill(TINT), fill(INK), 'ffmpeg')}

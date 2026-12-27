@@ -5,22 +5,24 @@
 
 Twice the same card and the same jobs: without gpuq one breaks at the edge of the card, with gpuq
 it stands in line and goes in when there is room. The width of a block is its VRAM. The first
-frame says it all, and is what stays where nothing moves (reduced motion). Colors and type are
-those of the cover; the bird is the gpuq logo (docs/video/logo.js).
+frame says it all, and is what stays where nothing moves (reduced motion). The type and the blocks
+are those of the cover, the name is the gpuq logo (gpuq-lockup.svg), and coral stands for gpuq only:
+the bird and the card it looks after.
 """
 import pathlib
 import re
 
 from outline import SANS, Font
 
-DOCS = pathlib.Path(__file__).resolve().parents[2]
-LOGO = dict(re.findall(r"(\w+): '([^']+)'", (DOCS / 'video/logo.js').read_text()))
+HERE = pathlib.Path(__file__).resolve().parent
+DOCS = HERE.parents[1]
+BEAK, BIRD, NAME = re.findall(r' d="([^"]+)"', (HERE / 'gpuq-lockup.svg').read_text())
 W, H = 1200, 640
-LAGOON, GROUND, INK, CORAL, RED = '#008C7E', '#DDF4EF', '#16181C', '#E5534B', '#C23A32'
+LAGOON, TINT, BLUSH, INK, CORAL, RED = '#008C7E', '#86D8CB', '#FFE9E4', '#16181C', '#E5534B', '#C23A32'
 # class: its fill (or stroke) in the light and in the dark theme
 COLORS = {
-    'bg': (GROUND, INK), 'ink': (INK, '#fff'), 'card': ('#fff', '#2A3036'), 'edge': (INK, '#fff'), 'bad': (RED, '#FF8A80'),
-    'render': (INK, GROUND), 'on-render': ('#fff', INK), 'beak': (RED, '#FFB4A8'), 'eye': (GROUND, '#fff'),
+    'bg': (BLUSH, INK), 'ink': (INK, '#fff'), 'paper': ('#fff', INK), 'card': ('#fff', '#2A3036'), 'edge': (INK, '#fff'),
+    'render': (INK, BLUSH), 'on-render': ('#fff', INK), 'beak': (RED, '#FFB4A8'), 'eye': (BLUSH, '#fff'),
 }
 sans = Font(SANS, 600)
 GB, LEFT, HIGH, IN, GAP = 26, 44, 132, 8, 3   # one gigabyte, the card, its height, room around and between blocks
@@ -38,8 +40,8 @@ def block(x, y, gb, name, look, on):
             + text(name, 40, x + 22, y + HIGH / 2 + 14, on))
 
 
-def card(y):
-    return f'<rect class="card edge" x="{LEFT}" y="{y}" width="{24 * GB}" height="{HIGH}" rx="17" stroke-width="4"/>'
+def card(y, edge='class="card edge"'):
+    return f'<rect {edge} x="{LEFT}" y="{y}" width="{24 * GB}" height="{HIGH}" rx="17" stroke-width="4"/>'
 
 
 def broken(x, y, gb, name):
@@ -48,15 +50,26 @@ def broken(x, y, gb, name):
     zig = [f'{EDGE + dx} {y0 + f * h:.1f}' for f, dx in [(0, 0), (.22, 9), (.4, -7), (.63, 8), (.8, -6), (1, 2)]]
     left = f'M{x + GAP + 12} {y0}L{"L".join(zig)}H{x + GAP + 12}q-12 0 -12 -12V{y0 + 12}q0 -12 12 -12z'
     right = f'M{x1 - 12} {y0 + h}q12 0 12 -12V{y0 + 12}q0 -12 -12 -12L{"L".join(zig)}z'
-    red = f'fill="{RED}"'
-    return (f'<path {red} d="{left}"/><path {red} transform="translate(30 14) rotate(9 {EDGE} {y0 + h})" d="{right}"/>'
-            + text(name, 36, x + 17, y + HIGH / 2 + 13, 'fill="#fff"'))
+    return (f'<path {COMFY[0]} d="{left}"/><path {COMFY[0]} transform="translate(30 14) rotate(9 {EDGE} {y0 + h})" d="{right}"/>'
+            + text(name, 36, x + 17, y + HIGH / 2 + 13, COMFY[1]))
 
 
-def bird(x, y, h):
-    s = h / 134.2
-    return (f'<g transform="translate({x - 84 * s:.1f} {y - h}) scale({s:.4f})"><path class="beak" d="{LOGO["beak"]}"/>'
-            f'<path fill="{CORAL}" fill-rule="evenodd" d="{LOGO["bird"]}"/><circle class="eye" cx="10.6" cy="10.3" r="2.7"/></g>')
+def fails(x, y, s):
+    """What the program says, with a cross: no color, so it is not taken for gpuq's."""
+    w = sans.path(s, 38, 0, 0, -.015)[1]
+    return (f'<rect class="ink" x="{x}" y="{y - 34}" width="{w + 88:.1f}" height="68" rx="12"/>'
+            f'<path class="cross" stroke-width="6" stroke-linecap="round" d="M{x + 24} {y - 10}l20 20m0 -20l-20 20"/>'
+            + text(s, 38, x + 62, y + 13, 'class="paper"'))
+
+
+def title(word, y, k, bird):
+    """`word` and the name on one baseline; with the bird it is the logo as it is, `k` times its size."""
+    x = LEFT + sans.path(word, 54, 0, 0, -.015)[1] + 20
+    name = f'<path class="ink" transform="translate({106 if bird else 0} 92.2)" d="{NAME}"/>'
+    if bird:
+        name += (f'<path class="beak" d="{BEAK}"/><path fill="{CORAL}" fill-rule="evenodd" d="{BIRD}"/>'
+                 '<circle class="eye" cx="10.6" cy="10.3" r="2.7"/>')
+    return text(word, 54, LEFT, y, ink) + f'<g transform="translate({x:.1f} {y - 92.2 * k:.1f}) scale({k})">{name}</g>'
 
 
 # ---- what moves: seconds of a 20 s loop, and the state from there on ----
@@ -73,7 +86,7 @@ def o(v):
 
 comfy_in, blender_in, out = LEFT - LINE, LEFT + 10 * GB - (LINE + 10 * GB + 6), W - LINE + 10
 MOVES = {
-    'ollama': [(3.2, o(1)), (4, o(0)), (13, o(0)), (13.8, o(1))],
+    'llama': [(3.2, o(1)), (4, o(0)), (13, o(0)), (13.8, o(1))],
     'comfy': [(4.4, x(0)), (5.8, x(comfy_in)), (12.7, x(comfy_in)), (12.71, x(out)), (14.2, x(out)), (15.6, x(0))],
     'blender': [(6.2, x(0)), (7.6, x(blender_in)), (12.7, x(blender_in)), (12.71, x(out)), (14.8, x(out)), (16.2, x(0))],
     'gone': [(11.8, o(1)), (12.6, o(0)), (12.8, o(0)), (12.81, o(1))],
@@ -89,7 +102,8 @@ def frames(name, steps):
 
 
 def style(i):
-    return ''.join(f'.{c}{{{"stroke" if c == "edge" else "fill"}:{v[i]}}}' for c, v in COLORS.items())
+    return ''.join(f'.{c}{{{"stroke" if c == "edge" else "fill"}:{v[i]}}}' for c, v in COLORS.items()) \
+        + f'.cross{{stroke:{COLORS["paper"][i]}}}'
 
 
 def g(cls, body):
@@ -97,9 +111,10 @@ def g(cls, body):
 
 
 ink = 'class="ink"'
-says = ('Without gpuq, ComfyUI does not fit next to Ollama and runs out of memory. '
+COMFY = f'fill="{TINT}"', f'fill="{INK}"'
+says = ('Without gpuq, ComfyUI does not fit next to llama.cpp and runs out of memory. '
         'With gpuq, ComfyUI and Blender wait in line and run when the card has room.')
-line = (g('comfy', block(LINE, LOW, 10, 'ComfyUI', f'fill="{CORAL}"', 'fill="#fff"'))
+line = (g('comfy', block(LINE, LOW, 10, 'ComfyUI', *COMFY))
         + g('blender', block(LINE + 10 * GB + 6, LOW, 11, 'Blender', 'class="render"', 'class="on-render"')))
 svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-label="{says}">
 <!-- Made by docs/readme/src/overview.py; do not edit by hand. -->
@@ -108,17 +123,16 @@ svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewB
 @media (prefers-reduced-motion:no-preference){{.a{{animation:{LOOP}s cubic-bezier(.65,0,.35,1) infinite}}{"".join(frames(k, v) for k, v in MOVES.items())}}}</style>
 <defs><clipPath id="c"><rect width="{W}" height="{H}" rx="24"/></clipPath></defs>
 <g clip-path="url(#c)"><rect class="bg" width="{W}" height="{H}"/>
-{text('Without gpuq', 50, LEFT, TOP - 34, ink)}
-{text('24 GB GPU', 36, EDGE - sans.path('24 GB GPU', 36, 0, 0, -.015)[1], TOP - 34, ink)}
+{title('Without', TOP - 34, .76, False)}
+{text('24 GB GPU', 32, EDGE - sans.path('24 GB GPU', 32, 0, 0, -.015)[1], TOP - 34, ink)}
 {card(TOP)}
-{block(LEFT, TOP, 17, 'Ollama', f'fill="{LAGOON}"', 'fill="#fff"')}
+{block(LEFT, TOP, 17, 'llama.cpp', f'fill="{LAGOON}"', 'fill="#fff"')}
 {broken(LEFT + 17 * GB, TOP, 10, 'ComfyUI')}
-{text('out of memory', 46, LINE + 142, TOP + HIGH / 2 + 16, 'class="bad"')}
-{text('With gpuq', 50, LEFT, LOW - 34, ink)}
-{card(LOW)}
-{g('ollama', block(LEFT, LOW, 17, 'Ollama', f'fill="{LAGOON}"', 'fill="#fff"'))}
+{fails(LINE + 116, TOP + HIGH / 2, 'out of memory')}
+{title('With', LOW - 42, .92, True)}
+{card(LOW, f'class="card" stroke="{CORAL}"')}
+{g('llama', block(LEFT, LOW, 17, 'llama.cpp', f'fill="{LAGOON}"', 'fill="#fff"'))}
 {g('gone', line)}
-{bird(EDGE - 24, LOW - 1, 160)}
 {g('wait', text('wait their turn', 46, LINE + 4, LOW - 34, ink))}
 {g('run', text('run side by side', 46, LINE + 4, LOW + HIGH / 2 + 16, ink))}
 </g></svg>
