@@ -57,6 +57,7 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Config file (default\: search the usual places)]:CONFIG:_files' \
 '--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
 '--strict[Also fail when the VRAM probe does not work]' \
+'--watch[Also list the running programs each \[\[watch\]\] rule matches now]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0

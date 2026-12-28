@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use super::client::{self, ClientError};
 use super::status::{
-    age, arr, clock, explain, hold_line, immich_line, model_line, n, procs_text, s,
+    age, arr, clock, explain, hold_line, immich_line, model_line, n, procs_text, s, watch_line,
 };
 use super::{bird, say};
 use crate::text::unsafe_char;
@@ -795,6 +795,9 @@ impl App {
         }
         if let Some(h) = st.get("model_hold").filter(|v| v.is_object()) {
             second.push(Span::from(format!("   holding {}", hold_line(h))).yellow());
+        }
+        if let Some(line) = watch_line(st) {
+            second.push(Span::from(format!("   watch {line}")).dark_gray());
         }
         f.render_widget(
             Paragraph::new(vec![Line::from(first), Line::from(second)]),

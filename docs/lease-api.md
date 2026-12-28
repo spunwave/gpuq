@@ -118,6 +118,10 @@ entries have `kind` (`job`/`llm`), `class`, `name`, `wait_s`, `why`, `max_wait_s
 `wait_stats` (per class: `count`, `total_s`, `max_s`, `last_s`, `over_max_wait`) is present only
 with `[api] wait_stats = true`.
 
+`watch`, present when `[[watch]]` is configured, lists for each rule `name`, `class`, `running`,
+`released` (its hold ended while the program still runs) and, while such a program is seen,
+`stop_if` (`"running"` or `"not stopped"`). It carries no pattern, pid or command line.
+
 Unknown path: 404. Wrong method: 405. Arbiter stopped: 503.
 
 ## curl

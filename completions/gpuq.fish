@@ -54,6 +54,7 @@ complete -c gpuq -n "__fish_gpuq_using_subcommand daemon" -s h -l help -d 'Print
 complete -c gpuq -n "__fish_gpuq_using_subcommand check-config" -s c -l config -d 'Config file (default: search the usual places)' -r -F
 complete -c gpuq -n "__fish_gpuq_using_subcommand check-config" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand check-config" -l strict -d 'Also fail when the VRAM probe does not work'
+complete -c gpuq -n "__fish_gpuq_using_subcommand check-config" -l watch -d 'Also list the running programs each [[watch]] rule matches now'
 complete -c gpuq -n "__fish_gpuq_using_subcommand check-config" -s h -l help -d 'Print help'
 complete -c gpuq -n "__fish_gpuq_using_subcommand status" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand status" -l json -d 'Print the state as JSON'

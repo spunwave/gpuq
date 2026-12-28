@@ -6,7 +6,7 @@
 //! ```text
 //! gpuq setup [--system] [--dry-run] [--remove [--purge]]
 //! gpuq daemon [-c config] [-v]
-//! gpuq check-config [-c config] [--strict]
+//! gpuq check-config [-c config] [--strict] [--watch]
 //! gpuq status [--json]
 //! gpuq top [-n SECS]
 //! gpuq run [--class C] [--label TEXT] [--vram 8G|all] [--card NAME|LIST|all|any | --cards N] [--yieldable] [--fallback] [--name N] -- cmd ...
@@ -93,6 +93,9 @@ enum Cmd {
         /// Also fail when the VRAM probe does not work.
         #[arg(long)]
         strict: bool,
+        /// Also list the running programs each [[watch]] rule matches now.
+        #[arg(long)]
+        watch: bool,
     },
     /// Show the arbiter state, leases and queue.
     Status {
@@ -183,7 +186,11 @@ pub fn main() -> ExitCode {
     let code = match cli.cmd {
         Cmd::Setup(args) => setup::setup(args),
         Cmd::Daemon { config, verbose } => daemon::run_daemon(config, verbose),
-        Cmd::CheckConfig { config, strict } => daemon::check_config(config, strict),
+        Cmd::CheckConfig {
+            config,
+            strict,
+            watch,
+        } => daemon::check_config(config, strict, watch),
         Cmd::Status { json } => block_on(status::status(&api, json)),
         Cmd::Run(args) => block_on(run::run(&api, args)),
         Cmd::Hold(args) => block_on(run::hold(&api, args)),

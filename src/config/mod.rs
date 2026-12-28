@@ -13,6 +13,7 @@ mod immich;
 mod service;
 pub mod token;
 mod vram;
+mod watch;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -30,6 +31,7 @@ pub use desktop::{Desktop, Offload, Policy as DesktopPolicy};
 pub use immich::Immich;
 pub use service::{Flavor, Service, ServiceGate, ServiceKind, ServiceSpec};
 pub use vram::{parse_vram, VramParseError};
+pub use watch::{loaded_stamps, stamps, Matcher, Stamp, Watch, WatchDefaults, Watcher};
 
 /// Signals `gpuq run` may send to a yieldable job.
 pub const YIELD_SIGNALS: &[&str] = &[
@@ -94,6 +96,10 @@ pub struct Config {
     pub immich: Option<Immich>,
     /// Freeing the desktop's VRAM; off unless `policy` says otherwise.
     pub desktop: Desktop,
+    /// Programs that get an exclusive hold by themselves; none unless configured.
+    pub watch: Vec<Watch>,
+    /// What those rules share, and where more of them are.
+    pub watcher: Watcher,
 }
 
 impl Default for Config {
@@ -110,6 +116,8 @@ impl Default for Config {
             service: Vec::new(),
             immich: None,
             desktop: Desktop::default(),
+            watch: Vec::new(),
+            watcher: Watcher::default(),
         }
     }
 }
@@ -501,22 +509,22 @@ impl Config {
                     path: p.clone(),
                     source,
                 })?;
-                Self::parse(&text, &p.display().to_string())
+                Self::parse(&text, &p.display().to_string(), p.parent())
             }
         }
     }
 
     /// Parse and validate a TOML document.
     pub fn from_toml_str(text: &str) -> Result<Config, ConfigError> {
-        Self::parse(text, "config")
+        Self::parse(text, "config", None)
     }
 
-    fn parse(text: &str, origin: &str) -> Result<Config, ConfigError> {
+    fn parse(text: &str, origin: &str, base: Option<&Path>) -> Result<Config, ConfigError> {
         let parse_err = |message: String| ConfigError::Parse {
             origin: origin.to_string(),
             message,
         };
-        let table: toml::Table = text.parse().map_err(|e| parse_err(format!("{e}")))?;
+        let mut table: toml::Table = text.parse().map_err(|e| parse_err(format!("{e}")))?;
         if table.contains_key("comfyui") {
             return Err(parse_err(
                 "[comfyui] is no longer a built-in section; declare it as a [[service]] entry \
@@ -524,7 +532,9 @@ impl Config {
                     .to_string(),
             ));
         }
-        let cfg: Config = table.try_into().map_err(|e| parse_err(format!("{e}")))?;
+        let files = watch::prepare(&mut table, base).map_err(parse_err)?;
+        let mut cfg: Config = table.try_into().map_err(|e| parse_err(format!("{e}")))?;
+        cfg.watcher.files = files;
         cfg.check()?;
         Ok(cfg)
     }
@@ -588,6 +598,35 @@ impl Config {
             p.extend(im.problems(&classes));
         }
         p.extend(self.desktop.problems());
+        p.extend(self.watcher.problems());
+        for class in self.watcher.defaults.keys() {
+            if !self.class.contains_key(class) {
+                p.push(format!(
+                    "watcher.defaults.{class}: there is no [class.{class}]"
+                ));
+            }
+        }
+        let mut watched = HashSet::new();
+        for (i, w) in self.watch.iter().enumerate() {
+            let at = format!("watch #{} ({})", i + 1, w.name);
+            p.extend(w.problems(&at));
+            if !watched.insert(w.name.as_str()) {
+                p.push(format!("{at}: duplicate name"));
+            }
+            if !self.class.get(&w.class).is_some_and(|c| c.exclusive) {
+                p.push(format!(
+                    "{at}: class {:?} must have a [class.{}] with exclusive = true",
+                    w.class, w.class
+                ));
+            }
+            let on_hold = self.class.get(&w.class).map(|c| c.on_hold.is_empty());
+            if w.stop_if.is_some() && on_hold != Some(false) {
+                p.push(format!(
+                    "{at}: stop_if needs on_hold in [class.{}], the command that stops it",
+                    w.class
+                ));
+            }
+        }
         if self.gate.port == 0 {
             p.push("gate.port must be non-zero".into());
         }
@@ -985,6 +1024,9 @@ impl Config {
         }
         if let Some(im) = &self.immich {
             let _ = writeln!(s, "{}", im.summary());
+        }
+        for w in &self.watch {
+            let _ = writeln!(s, "watch {}", w.summary());
         }
         let cards = self.cards_with(found);
         let _ = writeln!(s, "{}", self.desktop.summary(&self.desktop_card(&cards)));

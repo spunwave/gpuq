@@ -467,6 +467,92 @@ for the setup and `examples/immich.toml`.
 The backlog is `waiting + active + delayed + paused` summed over `queues`. `gpuq check-config`
 prints one `immich:` line for the section.
 
+## [[watch]]
+
+Holds an `exclusive` class by itself while a program runs, such as a game started from the
+desktop menu. Off unless configured. Linux only. See `examples/game-watch.toml`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | The hold's owner is `watch:<name>` in `status`. |
+| `class` | required | A class with `exclusive = true`. The hold takes the whole card. |
+| `exe` | `[]` | File names of the executable (`/proc/PID/exe`), exact. |
+| `cmdline` | `[]` | Pieces of the command line. |
+| `cgroup` | `[]` | Names of one level of the cgroup path; `*` is any text. A Flatpak app runs in `app-flatpak-<id>-<number>.scope`. |
+| `exe_list` | none | A file that lists programs, one a line: a file name (`mygame.exe`) or the end of a path (`other game/othergame.exe`), in any case; `#` starts a comment. Compared with the executable and with the first argument, which under Wine is the Windows program. Read when the daemon starts or reloads; at most 16 MiB, and only a regular file. A missing file is logged and matches nothing. |
+| `stop_if` | none | `{ exe, cmdline, cgroup }`, matched like the keys above: a program that should not run beside the watched one. Needs `on_hold` in the class. |
+| `release_after_s` | `5` | How long nothing must match before the hold is released. |
+| `card` | primary card | The card to hold, as in `gpuq hold --card`. |
+
+`exe_list` is relative to the file it is written in. It, and the program (the first entry) of
+`on_hold`, `on_release`, `on_event` and a service's `start`, `stop` and `status`, may start
+with `~/`.
+
+### [watcher]
+
+What all rules share.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `rules_dir` | none | A folder of rule files, relative to the config file. Every `*.toml` in it is read, in the order of the names; hidden files are not. |
+| `poll_s` | `1` | How often `/proc` is read, 0.1 to 60. |
+| `stop_after_s` | `10` | How long a `stop_if` program must run beside the watched one before `on_hold` is run again. |
+| `stop_every_s` | `30` | The shortest time between two such runs. |
+| `stop_tries` | `3` | How many such runs at most. |
+| `auto_reload` | `false` | Reload the config when it, a rule file or an `exe_list` changes, one to two seconds after it was saved. A file with a mistake is not used: the running config stays. |
+| `on_event` | `[]` | A command (argv list) started when something happens, with a title and a text as two more arguments, such as `["notify-send", "-a", "gpuq"]`. Not waited for, killed after 10 s. `GPUQ_EVENT` is `running` and `closed` (the first program of a class starts, the last one has exited), `stopped` and `not-stopped` (a `stop_if` program), `reloaded` and `reload-failed` (by `auto_reload`). |
+| `[watcher.defaults.<class>]` | none | `stop_if`, `release_after_s` and `card` for the rules of that class that do not set them. |
+
+A rule file holds `[[watch]]` tables and nothing else. It cannot name a command, so a file from
+someone else can only decide what is recognised; what happens then is in your own config.
+`examples/watch.d` has files for Steam, Lutris, Minecraft, ComfyUI and more. They use the classes
+`game` and `gpuapp`, which your config must define as `examples/game-watch.toml` does:
+
+```toml
+[watcher]
+rules_dir = "watch.d"
+
+[watcher.defaults.game]
+release_after_s = 10
+stop_if = { exe = ["llama-server"] }
+```
+
+### Matching
+
+The lists that are given must all match (at least one is needed); within a list any entry
+does. `/proc` is read every `poll_s`, the GPU is not asked, and watched programs are never
+signalled.
+
+- **Only your own processes.** They must have the daemon's real uid, so this is for the user
+  service (`systemctl --user`), not the system one.
+- **It is late.** The program is noticed up to about a second after it starts, and it goes on
+  allocating VRAM while the card is being freed (an LLM finishes its requests first). Where
+  you control how a program is started, `gpuq hold --class game --until-release` before it
+  frees the card first. Do not start a game with `gpuq run`: it passes stop requests on to it.
+- `gpuq release --owner watch:<name>` ends the hold; it is not taken again until the program
+  has exited, or gpuq has been restarted.
+- A daemon restart keeps the hold, and so does a reload (`gpuq reload`, SIGHUP or
+  `auto_reload`) as long as the rule keeps its name.
+- While several watched programs of one class run on a card, the first hold stays until the last
+  of them has gone, so `on_release` does not run in between.
+- A broad rule matches more than you mean: `cmdline = ["game"]` also matches an editor that
+  has `game.toml` open.
+
+A server that gpuq does not proxy is stopped either by a `[[service]]` that yields or by the
+class's `on_hold` command (the example), which is not waited for.
+
+**`stop_if`** is for a server started by hand while the game already runs, which neither of
+those sees. While the watched program runs, its hold is there or queued, and the `stop_if`
+program has run beside it for `stop_after_s`, gpuq runs the class's `on_hold` again. It does so
+at most `stop_tries` times, `stop_every_s` apart, then warns and leaves the program alone until
+it or the hold has gone. Several rules or processes of the same program count once. gpuq
+itself never signals the program. A reload applies a changed `on_hold`.
+
+`gpuq status` and `top` show a `watch` line: each rule and whether its program runs. To write
+rules, run `gpuq check-config --watch` with the game open: it lists, for each rule, the
+processes of your user that match, with executable, command line and cgroup. The example has
+tested rules for Steam and Proton games, other Windows games and native ones.
+
 ## [desktop]
 
 What gpuq does with the graphical desktop when its VRAM is needed: nothing, stop it, or move

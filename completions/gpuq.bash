@@ -158,7 +158,7 @@ _gpuq() {
             return 0
             ;;
         gpuq__check__config)
-            opts="-c -h --config --strict --api --help"
+            opts="-c -h --config --strict --watch --api --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

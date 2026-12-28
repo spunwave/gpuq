@@ -261,7 +261,7 @@ impl Holds {
     }
 }
 
-fn card_text(c: &CardSel) -> Option<String> {
+pub(crate) fn card_text(c: &CardSel) -> Option<String> {
     match c {
         CardSel::Default => None,
         other => Some(other.to_string()),

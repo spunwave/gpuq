@@ -1,0 +1,6 @@
+# Blender, also for light work.
+
+[[watch]]
+name = "blender"
+class = "gpuapp"
+exe = ["blender"]

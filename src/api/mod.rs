@@ -50,8 +50,10 @@ use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use crate::arbiter::{ArbiterError, CardSel, ClassVram, Classes, Handle, LeaseRequest, Vram};
 use crate::text::one_line;
+use crate::workload::watch::Board;
 
 mod holds;
+pub(crate) use holds::card_text;
 pub use holds::{process_exit, HoldInfo, Holds};
 
 /// Default gap between keepalive pings on a lease stream.
@@ -89,6 +91,7 @@ pub struct Api {
     reload: Option<Reloader>,
     procs: Option<ProcScan>,
     holds: Holds,
+    watch: Board,
     token: Option<String>,
     bind_host: String,
     /// `bind_host` is a loopback address: read-only routes need no token.
@@ -118,6 +121,7 @@ impl Api {
             desktop: None,
             reload: None,
             procs: None,
+            watch: Board::default(),
             holds: Holds::default(),
             token: None,
             bind_host: "127.0.0.1".into(),
@@ -145,6 +149,12 @@ impl Api {
     /// keeps them in memory only).
     pub fn with_holds(mut self, holds: Holds) -> Self {
         self.holds = holds;
+        self
+    }
+
+    /// Show the `[[watch]]` rules in `/status`.
+    pub fn with_watch(mut self, watch: Board) -> Self {
+        self.watch = watch;
         self
     }
 
@@ -367,6 +377,10 @@ impl Api {
         if let Some(obj) = v.as_object_mut() {
             obj.insert("schema".into(), json!(STATUS_SCHEMA));
             obj.insert("holds".into(), self.holds.status_json());
+            let watched = self.watch.list();
+            if !watched.is_empty() {
+                obj.insert("watch".into(), json!(watched));
+            }
             obj.insert("version".into(), json!(env!("GPUQ_VERSION")));
         }
         json_resp(StatusCode::OK, v)

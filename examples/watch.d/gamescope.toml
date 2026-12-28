@@ -1,0 +1,6 @@
+# Anything run in gamescope.
+
+[[watch]]
+name = "gamescope"
+class = "game"
+exe = ["gamescope", "gamescope-wl"]

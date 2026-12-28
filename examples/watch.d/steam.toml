@@ -1,0 +1,7 @@
+# Any game started by Steam, native or Proton: Steam runs each under its `reaper`.
+
+[[watch]]
+name = "steam"
+class = "game"
+exe = ["reaper"]
+cmdline = ["SteamLaunch AppId="]

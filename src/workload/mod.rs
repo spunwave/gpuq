@@ -7,6 +7,7 @@ pub mod hook;
 pub mod immich;
 pub mod managed;
 pub mod service;
+pub mod watch;
 
 use std::io;
 use std::time::Duration;

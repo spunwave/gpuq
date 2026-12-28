@@ -1,0 +1,12 @@
+# Other programs that fill the card. Only for tools that gpuq does not run as a [[service]].
+# The ollama rule matches while a model is loaded, not while the server waits.
+
+[[watch]]
+name = "comfyui"
+class = "gpuapp"
+cmdline = ["ComfyUI/venv/bin/python main.py", "ComfyUI/main.py"]
+
+[[watch]]
+name = "ollama"
+class = "gpuapp"
+cmdline = ["lib/ollama/llama-server", "ollama runner "]

@@ -12,7 +12,8 @@ back afterwards. (The other direction, freeing the VRAM an idle desktop holds, i
 Today it is manual but complete: an `exclusive` class with `unload_llm` and `evict` (see
 `examples/exclusive-class.toml`), held with `gpuq hold --class game -- CMD` for as long as
 the program lives, or `gpuq hold --class game --until-release` / `gpuq release --owner` as a
-toggle. Still to do: noticing the program by itself.
+toggle. Programs named in `[[watch]]` are noticed by themselves (see `config.md`). Still to
+do: detecting the foreground GPU user without being told what to look for.
 
 ## Multi-GPU leftovers
 

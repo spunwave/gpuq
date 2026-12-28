@@ -301,6 +301,9 @@ fn render(st: &Value) -> String {
     for h in arr(st, "holds") {
         put("hold", hold_text(h));
     }
+    if let Some(line) = watch_line(st) {
+        put("watch", line);
+    }
     for w in arr(st, "queue") {
         let vram = w
             .get("vram")
@@ -430,6 +433,36 @@ pub(super) fn hold_line(h: &Value) -> String {
         s(h, "behind_model"),
         age(n(h, "since_s"))
     )
+}
+
+/// `mygame running (game) · factorio idle` for the `watch` list, if there is one.
+pub(super) fn watch_line(st: &Value) -> Option<String> {
+    let yes = |w: &Value, key: &str| w.get(key).and_then(Value::as_bool) == Some(true);
+    let one = |w: &Value| {
+        let mut text = if yes(w, "released") {
+            format!("{} running, not held", s(w, "name"))
+        } else if yes(w, "running") {
+            format!("{} running ({})", s(w, "name"), s(w, "class"))
+        } else {
+            format!("{} idle", s(w, "name"))
+        };
+        match w.get("stop_if").and_then(Value::as_str) {
+            Some("not stopped") => text.push_str(", stop_if program could NOT be stopped"),
+            Some(_) => text.push_str(", stop_if program running"),
+            None => {}
+        }
+        text
+    };
+    let all = arr(st, "watch");
+    let runs = |w: &&Value| yes(w, "running");
+    // With many rules, those with nothing to say are only counted.
+    let few = all.len() <= 3;
+    let mut rules: Vec<String> = all.iter().filter(|w| few || runs(w)).map(one).collect();
+    let idle = all.len() - rules.len();
+    if idle > 0 {
+        rules.push(format!("{idle} idle"));
+    }
+    (!rules.is_empty()).then(|| rules.join(" · "))
 }
 
 /// `released (stopped) 2m5s: why` for the `desktop` object.
@@ -629,6 +662,31 @@ mod tests {
             "how": {"moved": {"auto_restore": false}}, "since_s": 5, "why": "moved"}});
         assert!(render(&st).contains("released (moved) 5s: moved"));
         assert!(!render(&json!({"state": "llm"})).contains("desktop"));
+    }
+
+    #[test]
+    fn renders_the_watch_rules_on_one_line() {
+        let st = json!({"state": "jobs", "watch": [
+            {"name": "mygame", "class": "game", "running": true, "released": false,
+             "stop_if": "not stopped"},
+            {"name": "steam", "class": "game", "running": false, "released": false},
+            {"name": "other", "class": "game", "running": true, "released": true}]});
+        let t = render(&st);
+        assert!(
+            t.contains(
+                "watch      mygame running (game), stop_if program could NOT be stopped · \
+                 steam idle · other running, not held\n"
+            ),
+            "{t}"
+        );
+        assert!(!render(&json!({"state": "llm"})).contains("watch"));
+        let rule = |name: &str, running: bool| json!({"name": name, "class": "game", "running": running, "released": false});
+        let many = ["a", "b", "c", "d", "e"].map(|n| rule(n, n == "c"));
+        let out = render(&json!({"state": "jobs", "watch": many}));
+        assert!(
+            out.contains("watch      c running (game) · 4 idle"),
+            "{out}"
+        );
     }
 
     #[test]

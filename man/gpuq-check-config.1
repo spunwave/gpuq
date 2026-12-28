@@ -8,7 +8,7 @@ gpuq\-check\-config \- Load and validate the config, then exit
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH SYNOPSIS
-\fBgpuq check config\fR [\fB\-\-api\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-strict\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgpuq check config\fR [\fB\-\-api\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-strict\fR] [\fB\-\-watch\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -25,6 +25,9 @@ Config file (default: search the usual places)
 .TP
 \fB\-\-strict\fR
 Also fail when the VRAM probe does not work
+.TP
+\fB\-\-watch\fR
+Also list the running programs each [[watch]] rule matches now
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

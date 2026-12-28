@@ -9,6 +9,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `[[watch]]`: opt-in; the daemon holds an exclusive class by itself while a program of its own
+  user runs, found by executable, command line, cgroup scope or a list of names (`exe_list`).
+  With `stop_if`, the class's `on_hold` is run again when a model server is started beside it.
+- `[watcher]`: timings, defaults per class, `rules_dir` (a folder of rule files, which cannot
+  hold commands; see `examples/watch.d`), `on_event` for notifications and `auto_reload`.
+- `gpuq status` and `top` show the `[[watch]]` rules, `gpuq check-config --watch` lists the
+  processes each one matches, and `gpuq reload` applies changed rules.
+- The program of a command (`on_hold`, `on_release`, `on_event` and a service's `start`, `stop`
+  and `status`) may start with `~/`.
 - `gpuq --version` in a terminal shows the gpuq flamingo beside the version. In a pipe or a file,
   and in a terminal that is narrow, is `dumb` or has no UTF-8 locale, it is still the one line.
   `NO_COLOR` is respected.

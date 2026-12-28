@@ -247,6 +247,35 @@ async fn check_config_accepts_a_good_config_and_reads_the_probe() {
     assert!(d.out.contains("100 / 24560 MiB"), "{}", d.out);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn check_config_watch_lists_the_programs_a_rule_matches() {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let rule = "\n[class.game]\npriority = 0\nexclusive = true\n\
+                [[watch]]\nname = \"nap\"\nclass = \"game\"\ncmdline = [\"31.4159\"]\n";
+    let cfg = setup.config(&fake.url(), rule);
+    let mut child = std::process::Command::new("sleep")
+        .arg("31.4159")
+        .spawn()
+        .unwrap();
+    let d = run_cli(&["check-config", "-c", cfg.to_str().unwrap(), "--watch"]).await;
+    let pid = child.id();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(
+        d.out.contains("watch nap match: 1 process(es)"),
+        "{}",
+        d.out
+    );
+    assert!(
+        d.out.contains(&format!("pid {pid}  exe sleep")),
+        "{}",
+        d.out
+    );
+}
+
 #[tokio::test]
 async fn check_config_lists_every_problem_and_exits_1() {
     let setup = Setup::new();
@@ -864,4 +893,52 @@ async fn check_config_lists_detected_cards_and_exclusions() {
     let d = run_cli(&["check-config", "-c", cfg.to_str().unwrap()]).await;
     assert_eq!(d.rc, 1, "{}", d.out);
     assert!(d.err.contains("unknown card \"gpu1\""), "{}", d.err);
+}
+
+/// `[watcher] auto_reload`: a saved rule file is used, a broken one is not, and both are told.
+#[tokio::test]
+async fn changed_rule_files_are_loaded_by_themselves() {
+    let setup = Setup::new();
+    let cfg = setup.config("http://127.0.0.1:1", "backend = \"none\"");
+    let (dir, log) = (setup.path("rules"), setup.path("events"));
+    std::fs::create_dir(&dir).unwrap();
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "\n[class.game]\npriority = 0\nexclusive = true\n\n[watcher]\nauto_reload = true\n\
+         rules_dir = \"rules\"\non_event = [\"sh\", \"-c\", \
+         'echo \"$GPUQ_EVENT $2\" >> \"$0\"', {log:?}]\n"
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    let daemon = Daemon::start(&setup, &cfg).await;
+    let told = |n: usize| {
+        let log = log.clone();
+        async move {
+            for _ in 0..100 {
+                let t = std::fs::read_to_string(&log).unwrap_or_default();
+                if t.lines().count() >= n {
+                    return t.lines().map(str::to_owned).collect::<Vec<_>>();
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            panic!("no event {n}");
+        }
+    };
+    let file = std::path::Path::new(&dir).join("a.toml");
+    let rule = "[[watch]]\nname = \"a\"\nclass = \"game\"\nexe = [\"no-such-game\"]\n";
+    std::fs::write(&file, rule).unwrap();
+    assert_eq!(told(1).await[0], "reloaded 1 rules in use.");
+    std::fs::write(&file, "[[watch]\n").unwrap();
+    let second = told(2).await[1].clone();
+    assert!(
+        second.starts_with("reload-failed ") && second.contains("a.toml"),
+        "{second}"
+    );
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(told(3).await[2], "reloaded 0 rules in use.");
+    // Told once each, and a reload by hand is not repeated.
+    std::fs::write(&file, rule).unwrap();
+    kill(daemon.pid(), Signal::SIGHUP).unwrap();
+    sleep(Duration::from_millis(2500)).await;
+    assert_eq!(told(3).await.len(), 3);
+    assert_eq!(daemon.terminate().await, 0);
 }

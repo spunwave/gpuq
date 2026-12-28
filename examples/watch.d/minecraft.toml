@@ -1,0 +1,7 @@
+# Minecraft Java, from Prism Launcher or the official launcher.
+
+[[watch]]
+name = "minecraft"
+class = "game"
+exe = ["java", "javaw"]
+cmdline = ["org.prismlauncher.EntryPoint", "net.minecraft."]

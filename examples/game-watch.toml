@@ -1,0 +1,70 @@
+# Free the card by itself when a game is opened, for a local LLM server that gpuq does not
+# proxy (here llama-server as a systemd user service). gpuq runs as your own user service too
+# (`systemctl --user`): only that user's processes are watched.
+#
+# Nothing here starts a model. After the game, start it again yourself, or see on_release.
+
+[llm]
+backend = "none"
+
+[class.game]
+priority = 0
+exclusive = true          # required for [[watch]]
+on_hold = ["systemctl", "--user", "stop", "llama-server.service"]
+# Only if the model should come back after the game. It also runs after `gpuq hold` of this
+# class.
+# on_release = ["systemctl", "--user", "start", "llama-server.service"]
+
+# For programs that need the card but matter less than a game, such as ComfyUI or Blender. The
+# files in examples/watch.d use these two classes.
+[class.gpuapp]
+priority = 5
+exclusive = true
+on_hold = ["systemctl", "--user", "stop", "llama-server.service"]
+
+[watcher]
+poll_s = 1                # how often to look for programs
+# rules_dir = "watch.d"   # a folder of rule files, see examples/watch.d
+# auto_reload = true      # use changed files by themselves
+# on_event = ["notify-send", "-a", "gpuq"]
+
+# What all rules of the class use unless they say otherwise.
+[watcher.defaults.game]
+release_after_s = 10
+# A server started by hand while the game already runs: after it has run for 10 s beside the
+# hold, gpuq runs on_hold above (at most 3 times, 30 s apart).
+stop_if = { exe = ["llama-server"] }
+
+[[watch]]
+name = "mygame"
+class = "game"
+# Flatpak puts each app in a scope of its own.
+cgroup = ["app-flatpak-org.example.Game-*.scope"]
+
+# Other ways to match; the lists given must all match, any entry of a list will do:
+# exe = ["factorio"]               # file name of /proc/PID/exe
+# cmdline = ["Cyberpunk2077.exe"]  # a piece of the command line (Wine games)
+
+# --- other games ---------------------------------------------------------------------------
+# Check a rule with `gpuq check-config --watch` while the game runs. To use one, remove "#~ ".
+
+# Any game started by Steam, native or Proton: Steam runs each under its `reaper`.
+# For one game only, use cmdline = ["SteamLaunch AppId=570 "] (with the space).
+#~ [[watch]]
+#~ name = "steam"
+#~ class = "game"
+#~ exe = ["reaper"]
+#~ cmdline = ["SteamLaunch AppId="]
+
+# A Windows game outside Steam (Wine, Proton, Lutris, Heroic): the executable is Wine's, so
+# match the game's own file name on the command line.
+#~ [[watch]]
+#~ name = "cyberpunk"
+#~ class = "game"
+#~ cmdline = ["Cyberpunk2077.exe"]
+
+# A native game: the file name of its executable.
+#~ [[watch]]
+#~ name = "factorio"
+#~ class = "game"
+#~ exe = ["factorio"]

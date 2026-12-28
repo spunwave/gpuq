@@ -33,6 +33,7 @@ use crate::workload::hook::CommandHook;
 use crate::workload::immich::{self, ImmichView};
 use crate::workload::managed;
 use crate::workload::service::ServiceControl;
+use crate::workload::watch as watcher;
 
 /// How long the tasks get to finish after a shutdown signal.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -96,7 +97,7 @@ fn build_cards(specs: Vec<CardSpec>) -> Result<Vec<arbiter::Card>, String> {
 }
 
 /// `gpuq check-config`.
-pub fn check_config(path: Option<PathBuf>, strict: bool) -> ExitCode {
+pub fn check_config(path: Option<PathBuf>, strict: bool, watch: bool) -> ExitCode {
     let cfg = match Config::load(path.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -138,11 +139,53 @@ pub fn check_config(path: Option<PathBuf>, strict: bool) -> ExitCode {
             }
         }
     }
+    if watch {
+        show_watched(&cfg);
+    }
     if failed && strict {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// `gpuq check-config --watch`: what the daemon, run by this user, would see right now.
+#[cfg(unix)]
+fn show_watched(cfg: &Config) {
+    let source = watcher::Source::system(&cfg.watcher);
+    if cfg.watch.is_empty() {
+        outln!("watch: no [[watch]] rules");
+    }
+    for rule in &cfg.watch {
+        if let Some(why) = rule.list_problem() {
+            outln!("{why}");
+        }
+        let stop_if = rule.stop_if.iter().map(|m| ("stop_if", m.clone()));
+        for (what, m) in [("match", rule.matcher())].into_iter().chain(stop_if) {
+            let Some(found) = watcher::matching(&source.proc_root, source.uid, &m) else {
+                say("cannot read /proc");
+                return;
+            };
+            outln!("watch {} {what}: {} process(es)", rule.name, found.len());
+            for f in found {
+                // Command lines and cgroup names are other programs' text.
+                let cut = |s: &str| {
+                    crate::text::one_line(s)
+                        .chars()
+                        .take(160)
+                        .collect::<String>()
+                };
+                outln!("  pid {}  exe {}", f.pid, cut(&f.exe));
+                outln!("    cmdline {}", cut(&f.cmdline));
+                outln!("    cgroup {}", cut(&f.cgroup));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn show_watched(_: &Config) {
+    outln!("watch: Linux only");
 }
 
 /// What a card's probe says: the device and its VRAM, or why it cannot be read.
@@ -522,21 +565,26 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         desktop: desktop.clone(),
     });
     let current = Arc::new(std::sync::Mutex::new(cfg.clone()));
+    let (rules_tx, rules_rx) = tokio::sync::watch::channel(watcher::Setup {
+        rules: cfg.watch.clone(),
+        shared: cfg.watcher.clone(),
+        stamps: file_stamps(path, &cfg),
+    });
     let reloader: crate::api::Reloader = {
         let (h, cur, path) = (handle.clone(), current.clone(), path.map(Path::to_path_buf));
-        Arc::new(move || reload_config(path.as_deref(), &cur, &h))
+        Arc::new(move || reload_config(path.as_deref(), &cur, &h, &rules_tx))
     };
+    let holds = crate::api::Holds::new(cfg.api.holds_path());
+    holds.restore(&handle);
+    let board = watcher::Board::new(&cfg.watch);
     let mut api = Api::new(handle.clone(), extra)
         .with_token(api_token)
         .with_host(cfg.api.host.clone())
         .with_yield_signal(cfg.run.yield_signal.clone())
         .with_reload(reloader.clone())
         .with_procs(proc_scan(scan_cards, cfg.api.procs_elevate.clone()))
-        .with_holds({
-            let holds = crate::api::Holds::new(cfg.api.holds_path());
-            holds.restore(&handle);
-            holds
-        });
+        .with_holds(holds.clone())
+        .with_watch(board.clone());
     if let Some(d) = desktop {
         api = api.with_desktop(d);
     }
@@ -548,6 +596,22 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
                 tracing::error!("immich adapter stopped: {e:#}");
             }
         });
+    }
+    // Also without entries: a reload can bring some, and holds of earlier ones must end.
+    #[cfg(unix)]
+    {
+        tasks.spawn(watcher::run(
+            rules_rx.clone(),
+            watcher::Source::system(&cfg.watcher),
+            handle.clone(),
+            holds,
+            board,
+            stop_rx.clone(),
+        ));
+        if let Ok(Some(file)) = Config::resolve_path(path) {
+            let (cur, reload, rx) = (current.clone(), reloader.clone(), stop_rx.clone());
+            tasks.spawn(auto_reload(file, cur, reload, rules_rx.clone(), rx));
+        }
     }
     let services = cfg.service.clone();
     let managed_rx = stop_rx.clone();
@@ -617,15 +681,86 @@ fn proc_scan(cards: Vec<(String, PathBuf, String)>, elevate: Vec<String>) -> cra
     })
 }
 
-/// Re-read the config. Classes, class rules and the scheduling settings apply at once; other
-/// changes are named and need a restart.
+/// The files of the config the daemon was started with, and their state.
+fn file_stamps(path: Option<&Path>, cfg: &Config) -> Vec<crate::config::Stamp> {
+    match Config::resolve_path(path) {
+        Ok(Some(file)) => crate::config::stamps(&file, cfg),
+        _ => Vec::new(),
+    }
+}
+
+/// While `[watcher] auto_reload` is on: reload when the config's files have changed and then
+/// stayed the same for one look, so that a file is not read half-written.
+#[cfg(unix)]
+async fn auto_reload(
+    file: PathBuf,
+    current: Arc<std::sync::Mutex<Config>>,
+    reload: crate::api::Reloader,
+    mut setup: tokio::sync::watch::Receiver<watcher::Setup>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    use crate::config::stamps;
+    let cfg = || current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let latest = |setup: &mut tokio::sync::watch::Receiver<watcher::Setup>| {
+        let s = setup.borrow_and_update();
+        (s.shared.auto_reload, s.stamps.clone())
+    };
+    let (mut on, mut applied) = latest(&mut setup);
+    let mut last = Vec::new();
+    loop {
+        // Nothing wakes this up while it is off.
+        tokio::select! {
+            _ = shutdown.wait_for(|s| *s) => return,
+            new = setup.changed() => {
+                if new.is_err() {
+                    return;
+                }
+                (on, applied) = latest(&mut setup);
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)), if on => {}
+        }
+        let now = stamps(&file, &cfg());
+        let settled = now == std::mem::replace(&mut last, now.clone());
+        if !settled || now == applied {
+            continue;
+        }
+        let event = match reload() {
+            Ok(msg) => {
+                (on, applied) = latest(&mut setup);
+                let restart = msg.split_once("; ").map(|(_, r)| format!(" ({r})"));
+                let n = setup.borrow().rules.len();
+                watcher::Event::Reloaded(format!(
+                    "{n} rules in use{}.",
+                    restart.unwrap_or_default()
+                ))
+            }
+            Err(e) => {
+                applied = now;
+                tracing::warn!("reload failed, keeping the running config: {e}");
+                watcher::Event::ReloadFailed(e)
+            }
+        };
+        let on_event = setup.borrow().shared.on_event.clone();
+        event.send(&on_event);
+    }
+}
+
+/// Re-read the config. Classes, class rules, watch rules and the scheduling settings apply at
+/// once; other changes are named and need a restart.
 fn reload_config(
     path: Option<&Path>,
     current: &std::sync::Mutex<Config>,
     handle: &arbiter::Handle,
+    rules: &tokio::sync::watch::Sender<watcher::Setup>,
 ) -> Result<String, String> {
-    let new = Config::load(path).map_err(|e| e.to_string())?;
     let mut cur = current.lock().unwrap_or_else(|e| e.into_inner());
+    let before = file_stamps(path, &cur);
+    let new = Config::load(path).map_err(|e| e.to_string())?;
+    let stamps = match Config::resolve_path(path) {
+        Ok(Some(file)) => crate::config::loaded_stamps(&file, &before, &new),
+        _ => Vec::new(),
+    };
     // What is left different once the reloadable parts are taken from the new config.
     let mut rest = cur.clone();
     rest.classes = new.classes.clone();
@@ -668,8 +803,17 @@ fn reload_config(
     applied.classes = new.classes.clone();
     applied.class = new.class.clone();
     applied.llm = rest.llm.clone();
+    applied.watch = new.watch.clone();
+    applied.watcher = new.watcher.clone();
+    // Sent also when nothing differs: an `exe_list` file may have changed.
+    rules.send_replace(watcher::Setup {
+        rules: new.watch,
+        shared: new.watcher,
+        stamps,
+    });
     *cur = applied;
-    let mut msg = "reloaded: classes, class rules and scheduling settings applied".to_owned();
+    let mut msg =
+        "reloaded: classes, class rules, watch rules and scheduling settings applied".to_owned();
     if !restart.is_empty() {
         msg.push_str(&format!(
             "; changed but needs a restart: {}",
