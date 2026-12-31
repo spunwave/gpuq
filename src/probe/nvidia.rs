@@ -3,12 +3,14 @@
 
 //! NVIDIA memory from `nvidia-smi --query-gpu`.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use super::{run_tool, ProbeError, VramProbe, VramReading, TOOL_TIMEOUT};
+use super::{procs, run_tool, ProbeError, VramProbe, VramReading, TOOL_TIMEOUT};
 
 pub const DEFAULT_TTL: Duration = Duration::from_millis(200);
 
@@ -43,6 +45,16 @@ fn parse(out: &str) -> Option<(u64, u64)> {
     let used = it.next()?.trim().parse().ok()?;
     let total = it.next()?.trim().parse().ok()?;
     it.next().is_none().then_some((used, total))
+}
+
+/// `pid, used MiB` per line. None when a line has no number (`[N/A]`): the list is incomplete.
+fn parse_apps(out: &str) -> Option<BTreeMap<u32, u64>> {
+    let mut apps = BTreeMap::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let (pid, used) = line.split_once(',')?;
+        *apps.entry(pid.trim().parse().ok()?).or_default() += used.trim().parse::<u64>().ok()?;
+    }
+    Some(apps)
 }
 
 #[async_trait]
@@ -81,5 +93,35 @@ impl VramProbe for NvidiaSmiProbe {
         };
         *cache = Some((Instant::now(), r));
         Ok(r)
+    }
+
+    /// The compute (CUDA) processes; nvidia-smi does not list programs that only draw here.
+    async fn processes(&self) -> Option<Vec<procs::ProcUse>> {
+        let argv = [
+            self.binary.clone(),
+            "--query-compute-apps=pid,used_memory".into(),
+            "--format=csv,noheader,nounits".into(),
+            "-i".into(),
+            self.index.to_string(),
+        ];
+        let apps = parse_apps(&run_tool(&argv, TOOL_TIMEOUT).await.ok()?)?;
+        Some(
+            apps.into_iter()
+                .filter_map(|(pid, mib)| procs::describe(Path::new("/proc"), pid, mib))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_use_of_each_process() {
+        let apps = parse_apps("1234, 500\n99, 20\n1234, 6\n").unwrap();
+        assert_eq!(apps, BTreeMap::from([(99, 20), (1234, 506)]));
+        assert_eq!(parse_apps("\n"), Some(BTreeMap::new()));
+        assert_eq!(parse_apps("1234, 500\n99, [N/A]\n"), None);
     }
 }

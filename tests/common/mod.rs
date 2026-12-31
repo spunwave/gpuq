@@ -16,6 +16,7 @@ use gpuq::arbiter::{
     Settings, Status, Tuning, Vram,
 };
 use gpuq::backend::{Backend, BackendError, Capabilities};
+use gpuq::probe::procs::ProcUse;
 use gpuq::probe::{ProbeError, VramProbe, VramReading};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
@@ -47,6 +48,8 @@ pub struct CardState {
     pub loaded: BTreeSet<String>,
     /// VRAM a "job" (or a desktop session) is using, MiB.
     pub extra: u64,
+    /// The use of each process, when the card tells it.
+    pub procs: Option<Vec<ProcUse>>,
     pub slot_tokens: u64,
     pub saved: BTreeMap<String, u64>,
     pub events: Vec<String>,
@@ -66,6 +69,7 @@ impl Default for FakeCard {
         FakeCard(Arc::new(Mutex::new(CardState {
             loaded: BTreeSet::new(),
             extra: 0,
+            procs: None,
             slot_tokens: 0,
             saved: BTreeMap::new(),
             events: Vec::new(),
@@ -113,6 +117,13 @@ impl FakeCard {
 
     pub fn set_job_vram(&self, mib: u64) {
         self.lock().extra = mib;
+    }
+
+    /// These processes use the card, and the card says what each one uses.
+    pub fn set_procs(&self, procs: &[ProcUse]) {
+        let mut s = self.lock();
+        s.extra = procs.iter().map(|p| p.vram_mib).sum();
+        s.procs = Some(procs.to_vec());
     }
 
     pub fn set_unload_fails(&self, on: bool) {
@@ -293,6 +304,10 @@ impl VramProbe for FakeProbe {
             total_mib: TOTAL_MIB,
             gtt_used_mib: Some(0),
         })
+    }
+
+    async fn processes(&self) -> Option<Vec<ProcUse>> {
+        self.card.lock().procs.clone()
     }
 }
 

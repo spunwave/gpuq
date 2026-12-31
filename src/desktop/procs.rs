@@ -10,7 +10,7 @@
 //! capabilities, such as `kwin_wayland`). Without root, gpuq runs the scan through `elevate`
 //! (`gpuq scan-drm`) when it has one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -94,7 +94,7 @@ pub fn scan(proc_root: &Path, nodes: &Nodes) -> Scan {
             continue;
         };
         match holder(&e.path(), pid, nodes) {
-            Ok(Some(h)) => out.holders.push(h),
+            Ok(Some((h, _))) => out.holders.push(h),
             Ok(None) => {}
             Err(()) => out.unreadable += 1,
         }
@@ -103,8 +103,39 @@ pub fn scan(proc_root: &Path, nodes: &Nodes) -> Scan {
     out
 }
 
+/// VRAM of each process under `proc_root` on the card with `nodes`, in MiB. A DRM client that
+/// a process passed on to its children is counted for the first of them only.
+pub fn vram_by_pid(proc_root: &Path, nodes: &Nodes) -> BTreeMap<u32, u64> {
+    let mut pids: Vec<u32> = fs::read_dir(proc_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    pids.sort_unstable();
+    let mut seen = HashSet::new();
+    let mut out = BTreeMap::new();
+    for pid in pids {
+        let Ok(Some((_, clients))) = holder(&proc_root.join(pid.to_string()), pid, nodes) else {
+            continue;
+        };
+        let kib: u64 = clients
+            .into_iter()
+            .filter(|(id, _)| seen.insert(id.clone()))
+            .map(|(_, kib)| kib)
+            .sum();
+        if kib > 0 {
+            out.insert(pid, kib.div_ceil(1024));
+        }
+    }
+    out
+}
+
+/// VRAM in KiB by DRM client id.
+type Clients = HashMap<String, u64>;
+
 /// `Err` when the fd directory cannot be read; a process that exits meanwhile is `Ok(None)`.
-fn holder(dir: &Path, pid: u32, nodes: &Nodes) -> Result<Option<Holder>, ()> {
+fn holder(dir: &Path, pid: u32, nodes: &Nodes) -> Result<Option<(Holder, Clients)>, ()> {
     let fds = match fs::read_dir(dir.join("fd")) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(()),
@@ -126,7 +157,7 @@ fn holder(dir: &Path, pid: u32, nodes: &Nodes) -> Result<Option<Holder>, ()> {
         return Ok(None);
     }
     // One DRM client can sit behind several fds (dup, fork); count each client once.
-    let mut clients: HashMap<String, u64> = HashMap::new();
+    let mut clients = Clients::new();
     let mut anonymous: u64 = 0;
     let mut reported = false;
     for fd in &matched {
@@ -149,14 +180,15 @@ fn holder(dir: &Path, pid: u32, nodes: &Nodes) -> Result<Option<Holder>, ()> {
     let cmdline = cmdline_text(&read("cmdline"));
     let cgroup = cgroup_path(&String::from_utf8_lossy(&read("cgroup")));
     let kib: u64 = clients.values().sum::<u64>() + anonymous;
-    Ok(Some(Holder {
+    let holder = Holder {
         pid,
         comm,
         cmdline,
         cgroup,
         primary,
         vram_mib: reported.then_some(kib.div_ceil(1024)),
-    }))
+    };
+    Ok(Some((holder, clients)))
 }
 
 /// What an fdinfo file says about one DRM client.
@@ -388,6 +420,22 @@ drm-resident-vram:\t8484 KiB\ndrm-memory-vram:\t8484 KiB\n";
         assert_eq!(kwin.cmdline, "/usr/bin/kwin_wayland --xwayland");
         assert_eq!(kwin.cgroup, KWIN_UNIT);
         assert!(!s.holders[2].primary);
+    }
+
+    #[test]
+    fn a_client_shared_with_a_child_is_counted_once() {
+        let d = tempfile::tempdir().unwrap();
+        let info = |id: u32| format!("drm-client-id:\t{id}\ndrm-resident-vram:\t2048 KiB\n");
+        let node = "/dev/dri/renderD128";
+        proc_entry(d.path(), 50, "sh", &["sh"], "/", &[(node, &info(1))]);
+        let child = [(node, info(1)), (node, info(2))];
+        let child: Vec<(&str, &str)> = child.iter().map(|(n, i)| (*n, i.as_str())).collect();
+        proc_entry(d.path(), 60, "job", &["job"], "/", &child);
+        proc_entry(d.path(), 70, "job", &["job"], "/", &[(node, &info(2))]);
+        assert_eq!(
+            vram_by_pid(d.path(), &nodes()),
+            BTreeMap::from([(50, 2), (60, 2)])
+        );
     }
 
     #[test]

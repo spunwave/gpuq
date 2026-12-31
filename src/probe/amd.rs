@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use super::{ProbeError, VramProbe, VramReading};
+use super::{procs, ProbeError, VramProbe, VramReading};
+use crate::desktop::procs::{vram_by_pid, Nodes};
 use crate::Mib;
 
 pub const DEFAULT_SYSFS_ROOT: &str = "/sys/bus/pci/devices";
@@ -21,13 +22,19 @@ const MIB: u64 = 1024 * 1024;
 pub struct AmdSysfsProbe {
     pci: String,
     dev: PathBuf,
+    sysfs_root: PathBuf,
 }
 
 impl AmdSysfsProbe {
     pub fn new(pci: impl Into<String>, sysfs_root: impl AsRef<Path>) -> Self {
         let pci = pci.into();
-        let dev = sysfs_root.as_ref().join(&pci);
-        Self { pci, dev }
+        let sysfs_root = sysfs_root.as_ref().to_path_buf();
+        let dev = sysfs_root.join(&pci);
+        Self {
+            pci,
+            dev,
+            sysfs_root,
+        }
     }
 
     fn read_mib(&self, name: &str) -> Result<Mib, ProbeError> {
@@ -55,6 +62,23 @@ impl VramProbe for AmdSysfsProbe {
             // Older kernels lack the counter; any failure just means "unknown".
             gtt_used_mib: self.read_mib("mem_info_gtt_used").ok(),
         })
+    }
+
+    /// From `/proc/*/fdinfo`: every process as root, those of the own user otherwise.
+    async fn processes(&self) -> Option<Vec<procs::ProcUse>> {
+        let nodes = Nodes::for_pci(&self.sysfs_root, &self.pci);
+        if nodes.is_empty() {
+            return None;
+        }
+        tokio::task::spawn_blocking(move || {
+            let root = Path::new("/proc");
+            vram_by_pid(root, &nodes)
+                .into_iter()
+                .filter_map(|(pid, mib)| procs::describe(root, pid, mib))
+                .collect()
+        })
+        .await
+        .ok()
     }
 }
 

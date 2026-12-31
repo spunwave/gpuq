@@ -22,6 +22,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After a restart of gpuq during a job, an LLM request or a new job no longer gets the card
   before the running job has taken its lease back. The wait ends when the job is back or gone,
   at the latest after `resume_grace_s`.
+- A program without a lease that starts while a job runs is now counted next to what the job
+  declared, so gpuq no longer gives that memory to the next job. A job that uses more than it
+  declared counts for what it uses. This needs the use of each process: see
+  [What counts as free](docs/how-it-works.md#what-counts-as-free) for when gpuq can read it.
 
 ## [0.6.1] - 2026-12-24
 
