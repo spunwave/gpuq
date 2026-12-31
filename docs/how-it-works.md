@@ -26,6 +26,28 @@ gpuq rests on four ideas.
 
 All the timings are settings.
 
+## What counts as free
+
+A job may take all the VRAM it declared at any time, so gpuq keeps that free for it. Free is the
+size of the card, minus what was in use before the first lease, minus what the leases declare,
+minus a margin (`margin_mib`).
+
+A program without a lease can start while a job runs. gpuq counts its memory too, and counts a
+job that uses more than it declared for what it uses, when it can tell which process belongs to
+which lease: the process that asked for the lease, what it started, and everything with its
+`GPUQ_LEASE_ID`. That works when:
+
+- gpuq runs as you (the user service) or as root. As the system user `gpuq` it cannot see enough
+  of the processes of others.
+- the card is an AMD card, or an NVIDIA card where `nvidia-smi` gives the memory of each
+  process. On NVIDIA only compute (CUDA) programs are counted, not a game.
+- every lease on the card shows a process of its own there. A job in a container or behind a
+  service does not.
+
+Programs in containers are not counted. Whenever gpuq cannot tell, it leaves such memory out
+rather than count that of a job twice; the total use of the card always counts. gpuq does not
+limit what a program takes: give each program that needs much VRAM a lease.
+
 ## Several cards
 
 gpuq finds every GPU on the machine and manages all of them from one queue, unless you leave

@@ -8,6 +8,7 @@ pub mod command;
 pub mod detect;
 pub mod intel;
 pub mod nvidia;
+pub mod procs;
 pub mod scan;
 
 use async_trait::async_trait;
@@ -42,6 +43,12 @@ pub trait VramProbe: Send + Sync + 'static {
     fn device(&self) -> String;
 
     async fn read(&self) -> Result<VramReading, ProbeError>;
+
+    /// The processes with memory on the card, as far as this user may see them. None when
+    /// the use of each process cannot be read.
+    async fn processes(&self) -> Option<Vec<procs::ProcUse>> {
+        None
+    }
 }
 
 /// How long an external probe command may run before it counts as failed.

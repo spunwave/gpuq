@@ -46,6 +46,7 @@ use super::{
     Vram, WaiterKind,
 };
 use crate::backend::{Backend, BackendError, Placement};
+use crate::probe::procs::ProcUse;
 use crate::probe::{VramProbe, VramReading};
 use crate::Mib;
 
@@ -614,6 +615,71 @@ fn declared_mib(held: &[Vram]) -> Mib {
         .fold(0, Mib::saturating_add)
 }
 
+/// Whose a process on a card is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    /// The lease at this place in the list that was asked about.
+    Lease(usize),
+    /// A program that has no lease on this card.
+    Outsider,
+    /// Cannot be told, or a job that is waiting for its lease (again): never counted.
+    Unknown,
+}
+
+/// What the use of each process adds to the count of a shared card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Traced {
+    /// The baseline plus what programs without a lease took since it was measured.
+    base: Mib,
+    /// Per lease, what it uses itself.
+    used: Vec<Mib>,
+}
+
+/// Tell what the leases use from what programs without a lease took since `baseline` was
+/// measured, when the processes used `before`. None when a lease shows no process on the card:
+/// its memory may be with a process that cannot be tied to it (a container, a service, another
+/// user), and must not be counted a second time on top of what it declared.
+fn trace(
+    procs: &[(Owner, ProcUse)],
+    leases: usize,
+    before: &HashMap<u32, Mib>,
+    baseline: Mib,
+    used_mib: Mib,
+) -> Option<Traced> {
+    let mut now = vec![0; leases];
+    let mut old = vec![0; leases];
+    let mut outside: Mib = 0;
+    // A program from before that is gone or restarted leaves room for the others.
+    let mut outside_old: Mib = before.values().sum();
+    for (owner, p) in procs {
+        let was = before.get(&p.pid).copied().unwrap_or(0);
+        match owner {
+            Owner::Outsider => outside += p.vram_mib,
+            Owner::Unknown => outside_old -= was,
+            Owner::Lease(i) => {
+                outside_old -= was;
+                now[*i] += p.vram_mib;
+                old[*i] += was;
+            }
+        }
+    }
+    if now.contains(&0) {
+        return None;
+    }
+    let used: Vec<Mib> = now
+        .iter()
+        .zip(&old)
+        .map(|(n, o)| n.saturating_sub(*o))
+        .collect();
+    // Memory that two processes share is reported for both: never more than the card says.
+    let rest = used_mib.checked_sub(used.iter().sum())?;
+    let grown = baseline + outside.saturating_sub(outside_old);
+    Some(Traced {
+        base: grown.min(rest.max(baseline)),
+        used,
+    })
+}
+
 /// Whether process `pid` exists, whoever owns it.
 #[cfg(unix)]
 fn runs(pid: u32) -> bool {
@@ -728,6 +794,11 @@ struct CardState {
     state: State,
     /// VRAM in use with no lease held (driver, desktop).
     baseline: Option<Mib>,
+    /// What each process used when the baseline was measured. None: not known.
+    before: Option<HashMap<u32, Mib>>,
+    /// With leases on the card, for the readings of this pass: what outsiders added to the
+    /// baseline, and what each lease (by id) uses. None: count by the baseline alone.
+    traced: Option<(Mib, HashMap<String, Mib>)>,
     /// VRAM in use right after the last unload.
     floor: Option<Mib>,
     /// Size of the card, from the last good reading.
@@ -739,6 +810,22 @@ struct CardState {
     /// Waiters (by arrival number) the offload hook already ran for.
     offload_tried: HashSet<u64>,
     probe_error: Option<String>,
+}
+
+impl CardState {
+    /// What is in use besides the leases.
+    fn base(&self) -> Option<Mib> {
+        self.traced.as_ref().map(|t| t.0).or(self.baseline)
+    }
+
+    /// What a lease counts for: what it declared, or what it uses when that is more.
+    fn counted(&self, l: &LeaseRec) -> Vram {
+        let used = self.traced.as_ref().and_then(|t| t.1.get(&l.id));
+        match (l.vram, used) {
+            (Vram::Mib(m), Some(&used)) => Vram::Mib(m.max(used)),
+            (vram, _) => vram,
+        }
+    }
 }
 
 struct Actor {
@@ -869,6 +956,8 @@ impl Actor {
                     State::Jobs { offload: None }
                 },
                 baseline: None,
+                before: None,
+                traced: None,
                 floor: None,
                 total: None,
                 grace_until: now,
@@ -1022,7 +1111,8 @@ impl Actor {
     }
 
     fn held_vram(&self, card: usize) -> Vec<Vram> {
-        self.held(card).map(|l| l.vram).collect()
+        let c = &self.cards[card];
+        self.held(card).map(|l| c.counted(l)).collect()
     }
 
     /// The cards the LLM holds now (unloading and restoring included), in card order.
@@ -2155,7 +2245,86 @@ impl Actor {
         let which: Vec<usize> = (0..self.cards.len())
             .filter(|&i| self.needs_read(i))
             .collect();
-        self.read_cards(&which).await
+        // Only a job with a size is weighed against what the processes use.
+        let sized = which.iter().copied().filter(|&i| {
+            self.top_for(i)
+                .is_some_and(|k| matches!(self.waiters[k].vram(), Some(Vram::Mib(_))))
+        });
+        let scans = sized.map(|i| {
+            let probe = self.cards[i].probe.clone();
+            async move { (i, timeout(PROBE_TIMEOUT, probe.processes()).await) }
+        });
+        let scans: Vec<_> = scans.collect();
+        let (readings, scans) = tokio::join!(self.read_cards(&which), join_all(scans));
+        for &i in &which {
+            self.cards[i].before = self.cards[i].before.take().filter(|_| self.busy(i));
+            self.cards[i].traced = None;
+        }
+        for (i, procs) in scans {
+            let (Ok(Some(procs)), Some(r)) = (procs, readings[i]) else {
+                continue;
+            };
+            if self.busy(i) {
+                self.cards[i].traced = self.trace_card(i, procs, r);
+            } else {
+                self.cards[i].before = Some(procs.iter().map(|p| (p.pid, p.vram_mib)).collect());
+            }
+        }
+        readings
+    }
+
+    fn trace_card(
+        &self,
+        card: usize,
+        procs: Vec<ProcUse>,
+        r: VramReading,
+    ) -> Option<(Mib, HashMap<String, Mib>)> {
+        let c = &self.cards[card];
+        let held: Vec<&LeaseRec> = self.held(card).collect();
+        let procs: Vec<_> = procs
+            .into_iter()
+            .map(|p| (self.owner(&held, &p), p))
+            .collect();
+        let t = trace(
+            &procs,
+            held.len(),
+            c.before.as_ref()?,
+            c.baseline?,
+            r.used_mib,
+        )?;
+        let used = held.iter().map(|l| l.id.clone()).zip(t.used).collect();
+        Some((t.base, used))
+    }
+
+    /// Whose process `p` is, with the leases `held` on its card.
+    fn owner(&self, held: &[&LeaseRec], p: &ProcUse) -> Owner {
+        if let Some(id) = &p.lease_id {
+            if let Some(i) = held.iter().position(|l| l.id == *id) {
+                return Owner::Lease(i);
+            }
+        }
+        let line = || std::iter::once(p.pid).chain(p.parents.iter().copied());
+        // Pid 1 is what a client in a container calls itself.
+        let of = |pid: Option<u32>| pid.filter(|&n| n > 1);
+        if let Some(i) = line().find_map(|n| held.iter().position(|l| of(l.pid) == Some(n))) {
+            return Owner::Lease(i);
+        }
+        // Its memory may be part of what a waiting job asks for.
+        let waits = self.waiters.iter().any(|w| match &w.want {
+            Want::Job { pid, .. } => of(*pid).is_some_and(|n| line().any(|a| a == n)),
+            Want::Llm { .. } => false,
+        });
+        // A lease whose connection broke, or from before a restart, can come back.
+        let returns = self.resume.iter().any(|(id, e)| {
+            let gone = !self.leases.iter().any(|l| l.id == *id);
+            gone && (p.lease_id.as_ref() == Some(id)
+                || of(e.pid).is_some_and(|n| line().any(|a| a == n)))
+        });
+        if waits || returns || !p.traceable {
+            Owner::Unknown
+        } else {
+            Owner::Outsider
+        }
     }
 
     async fn pass(&mut self) {
@@ -2942,7 +3111,7 @@ impl Actor {
 
     fn fits_now(&self, card: usize, vram: Vram, reading: VramReading) -> bool {
         let c = &self.cards[card];
-        fits(vram, &self.held_vram(card), c.baseline, reading, c.limits)
+        fits(vram, &self.held_vram(card), c.base(), reading, c.limits)
     }
 
     fn why_not_fit(&self, card: usize, vram: Vram, reading: VramReading) -> String {
@@ -2968,7 +3137,7 @@ impl Actor {
             Vram::Mib(m) => {
                 let free = free_mib(
                     reading,
-                    c.baseline,
+                    c.base(),
                     declared_mib(&self.held_vram(card)),
                     c.limits.margin_mib,
                 );
@@ -3002,17 +3171,17 @@ impl Actor {
         let stays: Vec<Vram> = held
             .iter()
             .filter(|l| !(l.yieldable && l.prio > w.prio))
-            .map(|l| l.vram)
+            .map(|l| c.counted(l))
             .collect();
         if stays.len() == held.len() {
             return false;
         }
         // Once the yielders are gone, use falls back to about the baseline.
         let after = VramReading {
-            used_mib: c.baseline.unwrap_or(reading.used_mib),
+            used_mib: c.base().unwrap_or(reading.used_mib),
             ..reading
         };
-        fits(vram, &stays, c.baseline, after, c.limits)
+        fits(vram, &stays, c.base(), after, c.limits)
     }
 
     fn lease_names(&self, card: usize) -> String {
